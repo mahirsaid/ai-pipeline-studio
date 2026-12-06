@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capabilities for main and capability pop-out windows",
+  "windows": ["main", "machine-capability"],
+  "permissions": ["core:default"]
+}

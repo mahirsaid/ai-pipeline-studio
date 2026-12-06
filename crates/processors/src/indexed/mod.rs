@@ -1,0 +1,487 @@
+use calamine::{open_workbook_auto, Data, Reader};
+use core_types::{AppError, DataRecord, PipelineStage, Result, UsabilityReport};
+use rusqlite::{Connection, OpenFlags};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use storage::AppStorage;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum IndexSource {
+    HisterSqlite {
+        db_path: PathBuf,
+        table_name: String,
+        url_column: String,
+        content_column: String,
+    },
+    TextFile(PathBuf),
+    JsonFile(PathBuf),
+    JsonlFile(PathBuf),
+    CsvFile {
+        path: PathBuf,
+        delimiter: u8,
+    },
+    ExcelFile(PathBuf),
+    Directory(PathBuf),
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(AppError::Cancelled(
+            "Pipeline cancelled during siphoning".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn push_record(batch: &mut Vec<DataRecord>, source_uri: String, raw_content: String) {
+    batch.push(DataRecord {
+        id: Uuid::new_v4(),
+        source_uri,
+        raw_content,
+        cleaned_content: None,
+        categories: Vec::new(),
+        usability: UsabilityReport::default(),
+        stage: PipelineStage::Indexed,
+    });
+}
+
+fn flush_batch<F>(
+    batch: &mut Vec<DataRecord>,
+    store: &AppStorage,
+    total: &mut usize,
+    on_batch: &mut F,
+) -> Result<()>
+where
+    F: FnMut(Vec<DataRecord>) -> Result<()>,
+{
+    if batch.is_empty() {
+        return Ok(());
+    }
+    store.stage_temp_batch(batch)?;
+    *total += batch.len();
+    on_batch(std::mem::take(batch))
+}
+
+#[derive(Clone)]
+pub struct IndexedProcessor {
+    pub batch_size: usize,
+}
+
+impl Default for IndexedProcessor {
+    fn default() -> Self {
+        Self { batch_size: 250 }
+    }
+}
+
+impl IndexedProcessor {
+    pub async fn siphon_batches<F>(
+        &self,
+        source: &IndexSource,
+        store: &AppStorage,
+        on_batch: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(Vec<DataRecord>) -> Result<()>,
+    {
+        let never_cancel = AtomicBool::new(false);
+        self.siphon_batches_controlled(source, store, &never_cancel, on_batch)
+            .await
+    }
+pub async fn siphon_batches_controlled<F>(
+        &self,
+        source: &IndexSource,
+        store: &AppStorage,
+        cancel: &AtomicBool,
+        on_batch: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(Vec<DataRecord>) -> Result<()>,
+    {
+        self.siphon_batches_sync(source, store, cancel, on_batch)
+    }
+
+    pub fn siphon_batches_sync<F>(
+        &self,
+        source: &IndexSource,
+        store: &AppStorage,
+        cancel: &AtomicBool,
+        mut on_batch: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(Vec<DataRecord>) -> Result<()>,
+    {
+        let mut total = 0usize;
+        match source {
+            IndexSource::HisterSqlite {
+                db_path,
+                table_name,
+                url_column,
+                content_column,
+            } => {
+                validate_ident(table_name)?;
+                validate_ident(url_column)?;
+                validate_ident(content_column)?;
+
+                let conn = Connection::open_with_flags(
+                    db_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|e| AppError::Processor {
+                    stage: "indexed",
+                    message: format!("Failed to open SQLite DB: {e}"),
+                })?;
+
+                let sql = format!("SELECT {url_column}, {content_column} FROM {table_name}");
+                let mut stmt = conn.prepare(&sql).map_err(|e| AppError::Processor {
+                    stage: "indexed",
+                    message: e.to_string(),
+                })?;
+                let mut rows = stmt.query([]).map_err(|e| AppError::Processor {
+                    stage: "indexed",
+                    message: e.to_string(),
+                })?;
+
+                let mut batch = Vec::with_capacity(self.batch_size);
+                while let Some(row) = rows.next().map_err(|e| AppError::Processor {
+                    stage: "indexed",
+                    message: e.to_string(),
+                })? {
+                    check_cancel(cancel)?;
+                    let uri: String = row.get(0).unwrap_or_default();
+                    let content: String = row.get(1).unwrap_or_default();
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+                    push_record(&mut batch, uri, content);
+                    if batch.len() >= self.batch_size {
+                        flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+                    }
+                }
+                flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+            }
+
+            IndexSource::TextFile(path) => {
+                reject_binary_file(path)?;
+                let file = File::open(path)?;
+                let reader = BufReader::new(file);
+                let uri_base = path.display().to_string();
+                let mut batch = Vec::with_capacity(self.batch_size);
+                let mut chunk = String::new();
+
+                for line in reader.lines() {
+                    check_cancel(cancel)?;
+                    let line = line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if !chunk.is_empty() {
+                        chunk.push('\n');
+                    }
+                    chunk.push_str(&line);
+
+                    if chunk.len() >= 2048 {
+                        push_record(&mut batch, uri_base.clone(), std::mem::take(&mut chunk));
+                        if batch.len() >= self.batch_size {
+                            flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+                        }
+                    }
+                }
+                if !chunk.trim().is_empty() {
+                    push_record(&mut batch, uri_base, chunk);
+                }
+                flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+            }
+
+            IndexSource::CsvFile { path, delimiter } => {
+                reject_binary_file(path)?;
+                let mut rdr = csv::ReaderBuilder::new()
+                    .flexible(true)
+                    .delimiter(*delimiter)
+                    .from_path(path)
+                    .map_err(|e| AppError::Processor {
+                        stage: "indexed",
+                        message: format!("CSV read error: {e}"),
+                    })?;
+
+                let headers = rdr.headers().ok().cloned();
+                let mut batch = Vec::with_capacity(self.batch_size);
+
+                for (idx, rec) in rdr.records().enumerate() {
+                    check_cancel(cancel)?;
+                    let rec = rec.map_err(|e| AppError::Processor {
+                        stage: "indexed",
+                        message: format!("CSV row {} error: {e}", idx + 1),
+                    })?;
+
+                    let row_text = if let Some(ref hdrs) = headers {
+                        rec.iter()
+                            .enumerate()
+                            .filter(|(_, val)| !val.trim().is_empty())
+                            .map(|(i, val)| {
+                                let col = hdrs.get(i).unwrap_or("col");
+                                format!("{col}: {val}")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    } else {
+                        rec.iter()
+                            .filter(|v| !v.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    };
+
+                    if row_text.trim().is_empty() {
+                        continue;
+                    }
+                    let uri = format!("{}#row{}", path.display(), idx + 1);
+                    push_record(&mut batch, uri, row_text);
+                    if batch.len() >= self.batch_size {
+                        flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+                    }
+                }
+                flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+            }
+
+            IndexSource::ExcelFile(path) => {
+                let mut workbook = open_workbook_auto(path).map_err(|e| AppError::Processor {
+                    stage: "indexed",
+                    message: format!("Failed to open Excel/spreadsheet: {e}"),
+                })?;
+
+                let sheet_names: Vec<String> = workbook.sheet_names().to_vec();
+                let mut batch = Vec::with_capacity(self.batch_size);
+
+                for sheet_name in sheet_names {
+                    check_cancel(cancel)?;
+                    let Ok(range) = workbook.worksheet_range(&sheet_name) else {
+                        continue;
+                    };
+                    let mut rows_iter = range.rows().enumerate();
+                    let header_row: Option<Vec<String>> = rows_iter
+                        .next()
+                        .map(|(_, r)| r.iter().map(cell_to_string).collect());
+
+                    if let Some(ref hdrs) = header_row {
+                        for (row_idx, row) in rows_iter {
+                            check_cancel(cancel)?;
+                            let row_text = row
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, cell)| {
+                                    let val = cell_to_string(cell);
+                                    if val.trim().is_empty() {
+                                        return None;
+                                    }
+                                    let col = hdrs
+                                        .get(i)
+                                        .filter(|h| !h.is_empty())
+                                        .map(|s| s.as_str())
+                                        .unwrap_or("col");
+                                    Some(format!("{col}: {val}"))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+
+                            if row_text.trim().is_empty() {
+                                continue;
+                            }
+                            let uri =
+                                format!("{}#{}!row{}", path.display(), sheet_name, row_idx + 1);
+                            push_record(&mut batch, uri, row_text);
+                            if batch.len() >= self.batch_size {
+                                flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+                            }
+                        }
+                    }
+                }
+                flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+            }
+
+            IndexSource::JsonFile(path) => {
+                reject_binary_file(path)?;
+                let file = File::open(path)?;
+                let root: serde_json::Value = serde_json::from_reader(BufReader::new(file))
+                    .map_err(|e| AppError::Processor {
+                        stage: "indexed",
+                        message: format!("Invalid JSON file: {e}"),
+                    })?;
+
+                let items: Vec<serde_json::Value> = match root {
+                    serde_json::Value::Array(arr) => arr,
+                    serde_json::Value::Object(ref map) => {
+                        if let Some(arr) = map
+                            .get("pages")
+                            .or_else(|| map.get("items"))
+                            .or_else(|| map.get("records"))
+                            .or_else(|| map.get("data"))
+                            .and_then(|v| v.as_array())
+                        {
+                            arr.clone()
+                        } else {
+                            vec![root]
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+
+                let mut batch = Vec::with_capacity(self.batch_size);
+                for item in items {
+                    check_cancel(cancel)?;
+                    let uri = item["url"]
+                        .as_str()
+                        .or_else(|| item["uri"].as_str())
+                        .or_else(|| item["link"].as_str())
+                        .unwrap_or("json-item")
+                        .to_string();
+
+                    let content = item["content"]
+                        .as_str()
+                        .or_else(|| item["text"].as_str())
+                        .or_else(|| item["body"].as_str())
+                        .or_else(|| item["html"].as_str())
+                        .or_else(|| item.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| {
+                            item.as_object()
+                                .map(|m| {
+                                    m.iter()
+                                        .map(|(k, v)| format!("{k}: {v}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" | ")
+                                })
+                                .unwrap_or_default()
+                        });
+
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+                    push_record(&mut batch, uri, content);
+                    if batch.len() >= self.batch_size {
+                        flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+                    }
+                }
+                flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+            }
+
+            IndexSource::JsonlFile(path) => {
+                reject_binary_file(path)?;
+                let file = File::open(path)?;
+                let reader = BufReader::new(file);
+                let mut batch = Vec::with_capacity(self.batch_size);
+
+                for line in reader.lines() {
+                    check_cancel(cancel)?;
+                    let line = line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let val: serde_json::Value =
+                        serde_json::from_str(&line).map_err(|e| AppError::Processor {
+                            stage: "indexed",
+                            message: format!("Invalid JSONL line: {e}"),
+                        })?;
+                    let uri = val["url"].as_str().unwrap_or("unknown").to_string();
+                    let content = val["content"].as_str().unwrap_or("").to_string();
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+                    push_record(&mut batch, uri, content);
+                    if batch.len() >= self.batch_size {
+                        flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+                    }
+                }
+                flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
+            }
+
+            IndexSource::Directory(dir) => {
+                total += self.read_dir_recursive(dir, store, cancel, &mut on_batch)?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn read_dir_recursive<F>(
+        &self,
+        dir: &Path,
+        store: &AppStorage,
+        cancel: &AtomicBool,
+        on_batch: &mut F,
+    ) -> Result<usize>
+    where
+        F: FnMut(Vec<DataRecord>) -> Result<()>,
+    {
+        let mut total = 0usize;
+        let mut batch = Vec::with_capacity(self.batch_size);
+
+        for entry in std::fs::read_dir(dir)? {
+            check_cancel(cancel)?;
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                total += self.read_dir_recursive(&path, store, cancel, on_batch)?;
+            } else if matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_lowercase())
+                    .as_deref(),
+                Some("txt" | "html" | "htm" | "md" | "log" | "xml")
+            ) {
+                if reject_binary_file(&path).is_err() {
+                    continue;
+                }
+                let content = std::fs::read_to_string(&path)?;
+                if content.trim().is_empty() {
+                    continue;
+                }
+                push_record(&mut batch, path.display().to_string(), content);
+                if batch.len() >= self.batch_size {
+                    flush_batch(&mut batch, store, &mut total, on_batch)?;
+                }
+            }
+        }
+        flush_batch(&mut batch, store, &mut total, on_batch)?;
+        Ok(total)
+    }
+}
+
+fn cell_to_string(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(s) => s.trim().to_string(),
+        Data::Int(i) => i.to_string(),
+        Data::Float(f) => f.to_string(),
+        Data::Bool(b) => b.to_string(),
+        Data::DateTime(dt) => dt.to_string(),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
+        Data::Error(_) => String::new(),
+    }
+}
+
+/// Rejects binary/corrupt files by checking the first 4 KiB for NUL bytes.
+fn reject_binary_file(path: &Path) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf)?;
+    if buf[..n].contains(&0) {
+        return Err(AppError::Processor {
+            stage: "indexed",
+            message: format!("Rejected binary/non-text file: {}", path.display()),
+        });
+    }
+    Ok(())
+}
+
+fn validate_ident(s: &str) -> Result<()> {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Ok(())
+    } else {
+        Err(AppError::Processor {
+            stage: "indexed",
+            message: format!("Invalid SQL identifier: '{s}'"),
+        })
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "app-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+core-types = { path = "../../core-types" }
+storage = { path = "../../storage" }
+processors = { path = "../../processors" }
+model-engine = { path = "../../model-engine" }
+tauri = { version = "2", features = [] }
+window-vibrancy = "0.5"
+tokio.workspace = true
+serde.workspace = true
+rfd = "0.15"
+serde_json.workspace = true
+uuid.workspace = true

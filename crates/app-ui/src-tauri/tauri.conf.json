@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AI Pipeline Studio",
+  "version": "0.1.0",
+  "identifier": "com.aipipeline.studio",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": ["icons/icon.ico"]
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        
+        "label": "main",
+        "title": "AI Pipeline Studio",
+        "width": 1220,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 640,
+        "transparent": true,
+        "decorations": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';"
+    }
+  }
+}

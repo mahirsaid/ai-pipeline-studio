@@ -1,0 +1,274 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Pipeline Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <nav class="glass-panel" aria-label="Workspace Navigation">
+      <h2 style="margin-top:0">Pipeline Studio</h2>
+      <button class="nav-btn active-tab" id="tab-workspace">Workspace</button>
+      <button class="nav-btn" id="tab-settings">Settings &amp; Runtimes</button>
+      <hr style="border:none;border-top:1px solid var(--glass-border);margin:10px 0;" />
+      <button class="nav-btn" id="btn-popout">Machine Capability Pop-Out</button>
+      <button class="nav-btn" id="btn-check-updates">Check Runtime Updates</button>
+      <div id="runtime-status" aria-live="polite" style="font-size:0.82rem;color:var(--text-muted);margin-top:10px;">
+        Checking runtimes on boot...
+      </div>
+      <div id="active-runtime-pill" class="resource-pill" aria-live="polite">
+        Active Backend: Auto
+      </div>
+      <div id="live-resources" class="resource-pill" aria-live="polite">
+        CPU: --% | RAM: -- / -- MB
+      </div>
+    </nav>
+
+    <main id="view-workspace" style="display:flex;flex-direction:column;gap:14px;">
+      <section class="glass-panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <h3 style="margin:0">1. Stacked Data Progress &amp; Usability</h3>
+          <button class="nav-btn" id="btn-toggle-view" style="width:auto;margin:0">View: Graph</button>
+        </div>
+
+        <div id="pipeline-status" aria-live="polite" style="margin-top:8px;font-size:0.88rem;color:var(--accent);">
+          Idle — select a Hister DB, Excel/CSV, JSON/JSONL file, or folder.
+        </div>
+
+        <div id="resume-banner" hidden style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(76,194,255,0.12);border:1px solid var(--glass-border);display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="resume-text" style="flex:1;font-size:0.85rem;"></span>
+          <button class="primary-btn" id="btn-resume-pipeline" style="width:auto;margin:0">Resume</button>
+          <button class="nav-btn" id="btn-discard-pipeline" style="width:auto;margin:0">Discard</button>
+        </div>
+
+        <div id="graph-view" class="compact-progress-row">
+          <div style="flex:1;min-width:180px;">
+            <div class="stacked-bar" role="img" aria-label="Usable vs dirty data ratio">
+              <div class="seg-usable" id="bar-usable" style="width:0%"></div>
+              <div class="seg-dirty" id="bar-dirty" style="width:0%"></div>
+            </div>
+            <div id="chart-readout" style="font-size:0.78rem;color:var(--text-muted);margin-top:5px;">
+              CPU: --% | Usable: 0.0% | Processed: 0
+            </div>
+          </div>
+          <canvas id="cpu-stock-chart" class="mini-sparkline" width="144" height="38" aria-label="Compact CPU processing indicator"></canvas>
+        </div>
+        <div id="numeric-view" hidden aria-live="polite" style="margin:10px 0;font-size:0.88rem;"></div>
+
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+          <input id="source-path" readonly placeholder="No data source selected..." style="flex:1;min-width:220px;padding:9px;border-radius:8px;border:1px solid var(--glass-border);background:rgba(0,0,0,0.25);color:var(--text-main);" />
+          <button class="nav-btn" id="btn-browse-data" style="width:auto;margin:0">Browse File (.txt, .json, .csv, .xlsx, .db)</button>
+          <button class="nav-btn" id="btn-browse-folder" style="width:auto;margin:0">Browse Folder</button>
+          <button class="primary-btn" id="btn-run-pipeline" style="width:auto;margin:0">Run Pipeline</button>
+          <button class="danger-btn" id="btn-cancel-pipeline" hidden disabled>Abort / Save</button>
+        </div>
+
+        <div id="verbose-log" class="verbose-log" aria-live="polite">Ready — activity log will stream here during upload &amp; processing.</div>
+      </section>
+
+      <section class="glass-panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h3 style="margin:0">1B. Feedback Review Queue</h3>
+          <span id="feedback-counts" style="font-size:0.84rem;color:var(--text-muted);">
+            Awaiting: 0 | Approved: 0 | Rejected: 0
+          </span>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center;">
+          <button class="nav-btn" id="btn-refresh-feedback" style="width:auto;margin:0">Refresh Queue</button>
+          <button class="good-btn" id="btn-approve-usable">Approve All Usable (&ge;55%)</button>
+          <div style="margin-left:auto;display:flex;gap:6px;">
+            <button class="nav-btn" id="btn-fb-prev" style="width:auto;margin:0" disabled>Prev</button>
+            <button class="nav-btn" id="btn-fb-next" style="width:auto;margin:0" disabled>Next</button>
+          </div>
+        </div>
+
+        <div id="feedback-list" class="feedback-list" aria-live="polite">
+          <div style="font-size:0.84rem;color:var(--text-muted);">No records awaiting review yet.</div>
+        </div>
+      </section>
+
+      <section class="grid-2">
+        <div class="glass-panel">
+          <h3 style="margin-top:0">2. Model Loader &amp; Ingestion</h3>
+          <div style="display:flex;gap:8px;margin-bottom:8px;">
+            <input id="model-path" readonly placeholder="Select .gguf / .safetensors / .onnx..." style="flex:1;padding:9px;border-radius:8px;border:1px solid var(--glass-border);background:rgba(0,0,0,0.25);color:var(--text-main);" />
+            <button class="nav-btn" id="btn-browse-model" style="width:auto;margin:0">Browse Model</button>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:8px;">
+            <button class="primary-btn" id="btn-load-model" style="margin:0;flex:1;">Inspect Model Internals</button>
+            <button class="danger-btn" id="btn-cancel-model" hidden disabled>Abort Scan</button>
+          </div>
+          <div id="model-checklist" aria-live="polite" style="font-size:0.84rem;margin:10px 0;display:grid;gap:4px;">
+            <div id="step-1">&#9711; 1. Parse Model Header &amp; Metadata</div>
+            <div id="step-2">&#9711; 2. Map Neural Network Topology</div>
+            <div id="step-3">&#9711; 3. Streaming Weight Scan (Safe Threads)</div>
+            <div id="step-4">&#9711; 4. Compile Neural Statistics</div>
+          </div>
+          <div class="stacked-bar" style="height:10px;margin:6px 0;">
+            <div class="seg-usable" id="model-scan-bar" style="width:0%"></div>
+          </div>
+          <pre id="model-info" style="font-size:0.82rem;color:var(--text-muted);white-space:pre-wrap;"></pre>
+
+          <hr style="border:none;border-top:1px solid var(--glass-border);margin:12px 0;" />
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <select id="ingest-strategy" class="select-input" aria-label="Ingestion Strategy">
+              <option value="lora">LoRA Fine-Tune Dataset (.jsonl)</option>
+              <option value="rag">RAG Context Injection (.json)</option>
+            </select>
+            <button class="nav-btn" id="btn-crawl-targets" style="width:auto;margin:0">Crawl Target Layers</button>
+            <button class="good-btn" id="btn-ingest-data">Ingest Approved Data</button>
+          </div>
+          <pre id="ingest-info" style="font-size:0.8rem;color:var(--text-muted);white-space:pre-wrap;margin-top:8px;"></pre>
+
+          <hr style="border:none;border-top:1px solid var(--glass-border);margin:12px 0;" />
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input id="model-prompt-input" class="text-input" placeholder="Test GGUF prompt on active CPU/GPU runtime..." style="flex:1;" />
+            <button class="primary-btn" id="btn-run-model-prompt" style="width:auto;margin:0;">Run Model</button>
+          </div>
+          <pre id="model-prompt-output" style="font-size:0.8rem;color:var(--text-muted);white-space:pre-wrap;margin-top:8px;"></pre>
+        </div>
+
+        <div class="glass-panel">
+          <h3 style="margin-top:0">3. Intelligence Rating (-10 to +10)</h3>
+          <div class="rating-meter" id="intel-score">0.00</div>
+          <div id="health-badge" style="font-size:0.84rem;color:var(--text-muted);margin-top:4px;">
+            Integrity: Not checked yet
+          </div>
+          <div id="eval-metrics" style="font-size:0.82rem;color:var(--accent);margin-top:4px;"></div>
+          <p id="eval-summary" style="color:var(--text-muted);font-size:0.88rem;">
+            Baseline 0.00 — load a model to verify integrity or compute post-ingestion intelligence delta.
+          </p>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <button class="nav-btn" id="btn-check-health" style="width:auto;margin:0">Check Model Health</button>
+            <button class="primary-btn" id="btn-run-eval" style="width:auto;margin:0">Evaluate Intelligence (-10..+10)</button>
+          </div>
+
+          <details style="font-size:0.8rem;color:var(--text-muted);">
+            <summary style="cursor:pointer;">Validation Logprobs &amp; Probability Vectors</summary>
+            <div class="eval-inputs">
+              <label>Before Logprobs (comma-separated)
+                <input id="eval-before-lp" class="text-input" value="-2.1, -1.9, -2.4, -2.0" />
+              </label>
+              <label>After Logprobs (comma-separated)
+                <input id="eval-after-lp" class="text-input" value="-1.7, -1.5, -1.9, -1.6" />
+              </label>
+              <label>Baseline Distribution P (comma-separated)
+                <input id="eval-base-p" class="text-input" value="0.25, 0.25, 0.25, 0.25" />
+              </label>
+              <label>Post Distribution Q (comma-separated)
+                <input id="eval-post-p" class="text-input" value="0.27, 0.24, 0.26, 0.23" />
+              </label>
+            </div>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <main id="view-settings" hidden style="display:flex;flex-direction:column;gap:14px;">
+      <section class="glass-panel">
+        <h3 style="margin-top:0">Compute Device, CPU Cores &amp; Memory Protection</h3>
+
+        <div class="setting-row">
+          <div>
+            <strong>Compute Backend (CPU / GPU Switch)</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Auto prefers your installed GPU runtime when a &ge;2 GB GPU is detected.</div>
+          </div>
+          <select id="cfg-compute-device" class="select-input" aria-label="Compute Backend">
+            <option value="Auto">Auto (GPU if available)</option>
+            <option value="Cpu">CPU Only</option>
+            <option value="Gpu">GPU Preferred (CUDA / Vulkan)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>Auto Core Scaling (50% base &rarr; 75% burst)</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Uncheck to manually lock exact worker thread count.</div>
+          </div>
+          <input type="checkbox" id="cfg-auto-cores" checked />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>Allocated CPU Threads: <span id="cfg-threads-label">Auto</span></strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Controls Rayon/pipeline workers without starving Windows.</div>
+          </div>
+          <input type="range" id="cfg-threads-slider" min="1" max="24" value="12" disabled style="width:200px;" />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>Allow Adaptive 75% Burst</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">In Auto mode, scale from 50% up to 75% when CPU &lt; 60% and RAM is healthy.</div>
+          </div>
+          <input type="checkbox" id="cfg-allow-burst" checked />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>RAM Guard Protection</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Automatically throttle/pause before heavy allocations if free RAM gets low.</div>
+          </div>
+          <input type="checkbox" id="cfg-ram-guard" checked />
+        </div>
+
+        <div class="setting-row" style="border-bottom:none;">
+          <div>
+            <strong>Minimum Free RAM Reserve (MB)</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">OS headroom floor (512 MB – 32768 MB).</div>
+          </div>
+          <input type="number" id="cfg-min-ram" class="text-input" value="1536" min="512" max="32768" step="256" style="width:130px;" />
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+          <button class="primary-btn" id="btn-save-settings" style="width:auto;margin:0;">Apply Resource Settings</button>
+          <span id="settings-saved-msg" style="font-size:0.84rem;color:var(--good);"></span>
+        </div>
+        <div id="settings-runtime-summary" class="resource-pill" style="margin-top:10px;">
+          Checking installed CPU/GPU runtimes...
+        </div>
+      </section>
+
+      <section class="glass-panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h3 style="margin:0">Runtime Manager &amp; SHA-256 Installer</h3>
+          <button class="nav-btn" id="btn-refresh-runtimes" style="width:auto;margin:0">Refresh Available Releases</button>
+        </div>
+
+        <div style="margin-top:10px;">
+          <label style="font-size:0.8rem;color:var(--text-muted);">
+            Optional Expected SHA-256 Checksum (leave blank to compute &amp; record SHA-256 automatically)
+            <input id="runtime-sha256" class="text-input" placeholder="64-char hex SHA-256 (optional)..." style="margin-top:4px;" />
+          </label>
+        </div>
+
+        <div id="runtime-install-status" style="font-size:0.84rem;color:var(--accent);margin-top:8px;"></div>
+        <div id="runtime-assets-list" class="runtime-list">
+          <div style="font-size:0.84rem;color:var(--text-muted);">Click "Refresh Available Releases" to view hardware-matched builds.</div>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--glass-border);margin:14px 0;" />
+        <h4 style="margin:0 0 8px 0;">Installed Runtimes (CPU &amp; GPU)</h4>
+        <div id="installed-runtimes-list" class="runtime-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="error-modal" class="modal-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="error-modal-title" hidden>
+    <div class="modal-card">
+      <h3 id="error-modal-title" style="margin:0 0 8px 0;color:var(--bad);">Operation Blocked / Error</h3>
+      <p id="error-modal-msg" style="margin:0 0 16px 0;font-size:0.9rem;line-height:1.45;color:var(--text-main);white-space:pre-wrap;"></p>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+        <button class="danger-btn" id="btn-modal-cancel-services" hidden>Cancel Running Services</button>
+        <button class="primary-btn" id="btn-modal-ok" style="width:auto;margin:0;min-width:90px;">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
