@@ -1,4 +1,3 @@
-
 use core_types::{
     AppError, ComputeDeviceMode, ModelInferenceSettings, ResourceSnapshot, Result,
     UserResourceSettings,
@@ -209,7 +208,9 @@ impl ResourceMonitor {
         } else if cpu_pressure {
             format!("[{mode_tag}] CPU busy ({cpu_usage_pct:.0}%) — throttled to {safe_worker_threads}/{logical_cores} threads")
         } else if cfg.allow_burst && cpu_usage_pct < 60.0 {
-            format!("[{mode_tag}] {safe_worker_threads}/{logical_cores} base (up to {burst_max} burst)")
+            format!(
+                "[{mode_tag}] {safe_worker_threads}/{logical_cores} base (up to {burst_max} burst)"
+            )
         } else {
             format!("[{mode_tag}] {safe_worker_threads}/{logical_cores} threads (50% cap)")
         };

@@ -1,9 +1,9 @@
-
 use crate::hardware::SystemCapability;
 use core_types::{AppError, ModelInferenceSettings, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,6 @@ pub struct RecommendedAsset {
     pub match_reason: String,
     pub recommended: bool,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeInferenceOutput {
     pub backend_used: String,
@@ -29,6 +28,27 @@ pub struct RuntimeInferenceOutput {
     pub executable: String,
     pub output_text: String,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub selected_device: Option<String>,
+    #[serde(default)]
+    pub offload_summary: Option<String>,
+    #[serde(default)]
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbedDevice {
+    pub id: String,
+    pub description: String,
+    pub vram_mb: u64,
+    pub is_discrete_hint: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceProbeReport {
+    pub devices: Vec<ProbedDevice>,
+    pub missing_cudart_dll: bool,
+    pub diagnostic: Option<String>,
 }
 
 pub fn runtime_flavor_dir_name(asset_name: &str) -> &'static str {
@@ -55,8 +75,9 @@ pub fn runtime_flavor_dir_name(asset_name: &str) -> &'static str {
 pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dest_dir)?;
     let file = File::open(zip_path)?;
-    let mut archive = ZipArchive::new(BufReader::new(file))
-        .map_err(|e| AppError::Model(format!("Invalid zip archive '{}': {e}", zip_path.display())))?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| {
+        AppError::Model(format!("Invalid zip archive '{}': {e}", zip_path.display()))
+    })?;
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -135,6 +156,243 @@ fn find_llama_executable_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
     None
 }
 
+fn build_runtime_path_env(exe: &Path, runtime_root: &Path) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = exe.parent() {
+        dirs.push(parent.to_path_buf());
+        if let Some(grandparent) = parent.parent() {
+            let cuda_dir = grandparent.join("llamacpp-cuda-gpu");
+            if cuda_dir.is_dir() && !dirs.contains(&cuda_dir) {
+                dirs.push(cuda_dir);
+            }
+        }
+    }
+    let root_dir = if runtime_root.is_dir() {
+        Some(runtime_root.to_path_buf())
+    } else {
+        runtime_root.parent().map(|p| p.to_path_buf())
+    };
+    if let Some(rd) = root_dir {
+        if rd.is_dir() && !dirs.contains(&rd) {
+            dirs.push(rd);
+        }
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
+fn dir_has_prefix_dll(dir: &Path, prefix: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .map(|n| {
+                let l = n.to_lowercase();
+                l.starts_with(prefix) && l.ends_with(".dll")
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn parse_vram_mb(desc: &str) -> u64 {
+    let lower = desc.to_lowercase();
+    for part in lower.split(['(', ',', ')']) {
+        let trimmed = part.trim();
+        if let Some(num_str) = trimmed
+            .strip_suffix("mib")
+            .or_else(|| trimmed.strip_suffix("mb"))
+        {
+            if let Ok(val) = num_str.trim().parse::<u64>() {
+                return val;
+            }
+        }
+    }
+    0
+}
+
+fn is_gpu_backend_device_id(id: &str) -> bool {
+    let lower = id.to_lowercase();
+    ["cuda", "vulkan", "rocm", "sycl", "opencl", "hip", "mtl"]
+        .iter()
+        .any(|p| {
+            lower
+                .strip_prefix(p)
+                .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false)
+        })
+}
+
+fn is_discrete_gpu_desc(desc: &str) -> bool {
+    let lower = desc.to_lowercase();
+    if lower.contains("microsoft basic render")
+        || lower.contains("llvmpipe")
+        || lower.contains("uhd graphics")
+        || lower.contains("iris")
+        || lower.contains("radeon(tm) graphics")
+    {
+        return false;
+    }
+    lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+        || lower.contains("quadro")
+        || lower.contains("tesla")
+        || lower.contains("radeon rx")
+        || lower.contains("arc ")
+}
+
+pub fn probe_llama_devices(runtime_path: &Path) -> DeviceProbeReport {
+    let Some(exe) = find_llama_executable(runtime_path) else {
+        return DeviceProbeReport {
+            devices: Vec::new(),
+            missing_cudart_dll: false,
+            diagnostic: Some("LlamaCpp executable not found in runtime path.".to_string()),
+        };
+    };
+
+    let exe_dir = exe.parent().unwrap_or(runtime_path);
+    let has_ggml_cuda = dir_has_prefix_dll(exe_dir, "ggml-cuda");
+    let has_local_cudart = dir_has_prefix_dll(exe_dir, "cudart64_");
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(exe_dir)
+        .env("PATH", build_runtime_path_env(&exe, runtime_path))
+        .stdin(Stdio::null())
+        .arg("--list-devices");
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(output) = cmd.output() else {
+        return DeviceProbeReport {
+            devices: Vec::new(),
+            missing_cudart_dll: false,
+            diagnostic: Some(format!(
+                "Failed to launch '{}' for device probe.",
+                exe.display()
+            )),
+        };
+    };
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut devices = Vec::new();
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if let Some((left, right)) = trimmed.split_once(':') {
+            let dev_id = left.trim();
+            let desc = right.trim();
+            if is_gpu_backend_device_id(dev_id)
+                && !devices.iter().any(|d: &ProbedDevice| d.id == dev_id)
+            {
+                devices.push(ProbedDevice {
+                    id: dev_id.to_string(),
+                    description: desc.to_string(),
+                    vram_mb: parse_vram_mb(desc),
+                    is_discrete_hint: is_discrete_gpu_desc(desc),
+                });
+            }
+        }
+    }
+
+    let has_cuda_device = devices
+        .iter()
+        .any(|d| d.id.to_lowercase().starts_with("cuda"));
+    let missing_cudart_dll = has_ggml_cuda && !has_cuda_device && !has_local_cudart;
+
+    let diagnostic = if output.status.code() == Some(-1073741515) || missing_cudart_dll {
+        Some(
+            "CUDA runtime DLLs (cudart64_*.dll / cublas64_*.dll) are missing. Install the companion 'cudart-llama-bin-win-cuda-*.zip' runtime in Settings, or switch GPU Backend to Vulkan."
+                .to_string(),
+        )
+    } else if devices.is_empty() {
+        Some("Runtime reported no GPU devices via --list-devices (CPU-only or missing GPU driver/runtime)."
+            .to_string())
+    } else {
+        None
+    };
+
+    DeviceProbeReport {
+        devices,
+        missing_cudart_dll,
+        diagnostic,
+    }
+}
+
+fn select_gpu_device(
+    devices: &[ProbedDevice],
+    gpu_device_index: Option<usize>,
+) -> Option<&ProbedDevice> {
+    if devices.is_empty() {
+        return None;
+    }
+    if let Some(idx) = gpu_device_index {
+        if let Some(dev) = devices.get(idx) {
+            return Some(dev);
+        }
+    }
+    devices.iter().max_by_key(|d| {
+        (
+            d.is_discrete_hint,
+            d.id.to_lowercase().starts_with("cuda"),
+            d.vram_mb,
+        )
+    })
+}
+
+fn parse_offload_stats(stderr: &str) -> (Option<(i32, i32)>, Option<String>) {
+    let mut offloaded: Option<(i32, i32)> = None;
+    let mut device_used: Option<String> = None;
+
+    for line in stderr.lines() {
+        let lower = line.to_lowercase();
+        if let Some(pos) = lower.find("offloaded ") {
+            let after = &line[pos + "offloaded ".len()..];
+            if let Some(ratio_tok) = after.split_whitespace().next() {
+                if let Some((a, b)) = ratio_tok.split_once('/') {
+                    if let (Ok(off), Ok(tot)) = (a.trim().parse::<i32>(), b.trim().parse::<i32>()) {
+                        offloaded = Some((off, tot));
+                    }
+                }
+            }
+        }
+        if let Some(pos) = lower.find("using device ") {
+            let after = line[pos + "using device ".len()..].trim();
+            if let Some(dev) = after.split_whitespace().next() {
+                device_used = Some(dev.trim_end_matches(',').to_string());
+            }
+        } else if device_used.is_none() {
+            if let Some(pos) = lower.find("assigned to device ") {
+                let after = line[pos + "assigned to device ".len()..].trim();
+                if let Some(dev) = after.split([',', ' ']).next() {
+                    if !dev.is_empty() {
+                        device_used = Some(dev.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    (offloaded, device_used)
+}
+
 pub fn run_gguf_with_runtime(
     runtime_path: &Path,
     model_path: &Path,
@@ -151,11 +409,23 @@ pub fn run_gguf_with_runtime(
         ))
     })?;
 
-    let gpu_layers = if use_gpu {
+    let requested_gpu_layers = if use_gpu {
         inference.gpu_layers.clamp(0, 999)
     } else {
         0
     };
+
+    let probe = if use_gpu && requested_gpu_layers > 0 {
+        Some(probe_llama_devices(runtime_path))
+    } else {
+        None
+    };
+
+    let selected_dev = probe
+        .as_ref()
+        .and_then(|p| select_gpu_device(&p.devices, gpu_device_index))
+        .map(|d| d.id.clone());
+
     let gen_threads = threads.max(1);
     let batch_threads = inference.prompt_batch_threads.unwrap_or(gen_threads).max(1);
     let exe_name = exe
@@ -169,10 +439,13 @@ pub fn run_gguf_with_runtime(
     if let Some(exe_dir) = exe.parent() {
         cmd.current_dir(exe_dir);
     }
+    cmd.env("PATH", build_runtime_path_env(&exe, runtime_path));
     cmd.stdin(Stdio::null());
 
-    if use_gpu {
-        if let Some(idx) = gpu_device_index {
+    if use_gpu && requested_gpu_layers > 0 {
+        if let Some(ref dev_id) = selected_dev {
+            cmd.arg("-dev").arg(dev_id);
+        } else if let Some(idx) = gpu_device_index {
             cmd.env("CUDA_VISIBLE_DEVICES", idx.to_string());
             cmd.env("GGML_VK_VISIBLE_DEVICES", idx.to_string());
         }
@@ -193,7 +466,7 @@ pub fn run_gguf_with_runtime(
         .arg("-tb")
         .arg(batch_threads.to_string())
         .arg("-ngl")
-        .arg(gpu_layers.to_string())
+        .arg(requested_gpu_layers.to_string())
         .arg("--temp")
         .arg(format!("{:.3}", inference.temperature))
         .arg("--top-p")
@@ -263,27 +536,57 @@ pub fn run_gguf_with_runtime(
         )));
     }
 
+    let (parsed_offload, logged_device) = parse_offload_stats(&stderr);
+    let effective_device = logged_device.or(selected_dev);
+    let actual_gpu_layers = parsed_offload
+        .map(|(off, _)| off)
+        .unwrap_or(requested_gpu_layers);
+    let offload_summary = parsed_offload.map(|(off, tot)| format!("{off}/{tot} layers"));
+
+    let mut diagnostic = probe.as_ref().and_then(|p| p.diagnostic.clone());
+    let backend_used = if !use_gpu || requested_gpu_layers == 0 {
+        "CPU (-ngl 0)".to_string()
+    } else if let Some((0, tot)) = parsed_offload {
+        if diagnostic.is_none() {
+            diagnostic = Some(format!(
+                "0/{tot} layers were offloaded to GPU; llama.cpp fell back to CPU. Check GPU VRAM, Memory Fit, or installed CUDA/Vulkan runtime."
+            ));
+        }
+        format!("CPU fallback (0/{tot} layers offloaded)")
+    } else if let Some((off, tot)) = parsed_offload {
+        match &effective_device {
+            Some(dev) => format!("GPU [{dev}] ({off}/{tot} layers)"),
+            None => format!("GPU ({off}/{tot} layers)"),
+        }
+    } else if let Some(dev) = &effective_device {
+        format!("GPU [{dev}] (requested -ngl {requested_gpu_layers})")
+    } else {
+        if diagnostic.is_none() {
+            diagnostic = Some(
+                "GPU was requested, but no GPU offload line was found in runtime logs.".to_string(),
+            );
+        }
+        format!("CPU/Unverified (requested -ngl {requested_gpu_layers})")
+    };
+
     let final_text = if !stdout.is_empty() {
         stdout
     } else if !stderr.is_empty() {
-        format!(
-            "[Model exited 0 with no generated stdout tokens — stderr log:]\n{stderr}"
-        )
+        format!("[Model exited 0 with no generated stdout tokens — stderr log:]\n{stderr}")
     } else {
         "[Model exited 0 with empty output — try increasing Max Tokens or disabling Memory Fit in Settings.]".to_string()
     };
 
     Ok(RuntimeInferenceOutput {
-        backend_used: if use_gpu && gpu_layers > 0 {
-            format!("GPU (-ngl {gpu_layers})")
-        } else {
-            "CPU (-ngl 0)".to_string()
-        },
-        gpu_layers,
+        backend_used,
+        gpu_layers: actual_gpu_layers,
         threads_used: gen_threads,
         executable: exe.display().to_string(),
         output_text: final_text,
         elapsed_ms: start.elapsed().as_millis(),
+        selected_device: effective_device,
+        offload_summary,
+        diagnostic,
     })
 }
 
@@ -311,12 +614,21 @@ impl RuntimeManager {
                 let lower = asset.name.to_lowercase();
                 let is_cudart_companion = lower.starts_with("cudart-");
 
-                let (recommended, reason) = if has_nvidia && lower.contains("cuda") && !is_cudart_companion {
-                    (true, "NVIDIA GPU detected — CUDA accelerated runtime".into())
+                let (recommended, reason) = if has_nvidia
+                    && lower.contains("cuda")
+                    && !is_cudart_companion
+                {
+                    (
+                        true,
+                        "NVIDIA GPU detected — CUDA accelerated runtime".into(),
+                    )
                 } else if is_cudart_companion {
                     (has_nvidia, "Companion CUDA runtime DLLs (required for CUDA build if CUDA Toolkit is missing)".into())
                 } else if lower.contains("vulkan") && (has_discrete_or_igpu || has_nvidia) {
-                    (!has_nvidia, "GPU Vulkan build (works on AMD Radeon & NVIDIA RTX)".into())
+                    (
+                        !has_nvidia,
+                        "GPU Vulkan build (works on AMD Radeon & NVIDIA RTX)".into(),
+                    )
                 } else if cap.arch == "aarch64" && lower.contains("arm64") {
                     (true, "Windows ARM64 native build".into())
                 } else if lower.contains("-cpu-")
@@ -418,9 +730,7 @@ impl RuntimeManager {
             .map(|s| s.eq_ignore_ascii_case("zip"))
             .unwrap_or(false)
         {
-            let flavor_dir = self
-                .install_dir
-                .join(runtime_flavor_dir_name(&asset.name));
+            let flavor_dir = self.install_dir.join(runtime_flavor_dir_name(&asset.name));
             let zip_owned = final_path.clone();
             let dir_owned = flavor_dir.clone();
 
@@ -607,9 +917,7 @@ impl RuntimeManager {
         asset: &RuntimeReleaseAsset,
         expected_sha256_hex: &str,
     ) -> Result<PathBuf> {
-        let (path, _) = self
-            .install_asset(asset, Some(expected_sha256_hex))
-            .await?;
+        let (path, _) = self.install_asset(asset, Some(expected_sha256_hex)).await?;
         Ok(path)
     }
 }

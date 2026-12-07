@@ -27,6 +27,136 @@ pub enum IndexSource {
     Directory(PathBuf),
 }
 
+/// Fast workload estimate returning `(estimated_records, total_bytes)` for realistic progress tracking.
+pub fn estimate_source_workload(source: &IndexSource) -> (usize, u64) {
+    match source {
+        IndexSource::HisterSqlite {
+            db_path,
+            table_name,
+            content_column,
+            ..
+        } => {
+            let bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+            if validate_ident(table_name).is_err() || validate_ident(content_column).is_err() {
+                return (0, bytes);
+            }
+            let Ok(conn) = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
+                return (0, bytes);
+            };
+            let sql = format!(
+                "SELECT COUNT(*) FROM {table_name} WHERE {content_column} IS NOT NULL AND TRIM({content_column}) != ''"
+            );
+            let count: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap_or(0);
+            (count.max(0) as usize, bytes)
+        }
+        IndexSource::TextFile(path) => {
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let est_records = ((bytes / 2048).max(if bytes > 0 { 1 } else { 0 })) as usize;
+            (est_records, bytes)
+        }
+        IndexSource::JsonlFile(path) => {
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let count = count_nonempty_lines_bounded(path, 64 * 1024 * 1024)
+                .unwrap_or_else(|| ((bytes / 512).max(1)) as usize);
+            (count, bytes)
+        }
+        IndexSource::CsvFile { path, .. } => {
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let lines = count_nonempty_lines_bounded(path, 64 * 1024 * 1024)
+                .map(|n| n.saturating_sub(1))
+                .unwrap_or_else(|| ((bytes / 256).max(1)) as usize);
+            (lines, bytes)
+        }
+        IndexSource::JsonFile(path) => {
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let est = if bytes <= 32 * 1024 * 1024 {
+                File::open(path)
+                    .ok()
+                    .and_then(|f| {
+                        serde_json::from_reader::<_, serde_json::Value>(BufReader::new(f)).ok()
+                    })
+                    .map(|root| match root {
+                        serde_json::Value::Array(arr) => arr.len(),
+                        serde_json::Value::Object(ref map) => map
+                            .get("pages")
+                            .or_else(|| map.get("items"))
+                            .or_else(|| map.get("records"))
+                            .or_else(|| map.get("data"))
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(1),
+                        _ => 1,
+                    })
+                    .unwrap_or(1)
+            } else {
+                ((bytes / 512).max(1)) as usize
+            };
+            (est, bytes)
+        }
+        IndexSource::ExcelFile(path) => {
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let rows = open_workbook_auto(path)
+                .ok()
+                .map(|mut wb| {
+                    let sheets = wb.sheet_names().to_vec();
+                    sheets
+                        .into_iter()
+                        .filter_map(|s| wb.worksheet_range(&s).ok())
+                        .map(|r| r.height().saturating_sub(1))
+                        .sum()
+                })
+                .unwrap_or_else(|| ((bytes / 256).max(1)) as usize);
+            (rows, bytes)
+        }
+        IndexSource::Directory(dir) => count_dir_workload(dir),
+    }
+}
+
+fn count_nonempty_lines_bounded(path: &Path, max_scan_bytes: u64) -> Option<usize> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > max_scan_bytes {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut count = 0usize;
+    for line in reader.lines().map_while(|r| r.ok()) {
+        if !line.trim().is_empty() {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn count_dir_workload(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let (f, b) = count_dir_workload(&path);
+            files += f;
+            bytes += b;
+        } else if matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_lowercase())
+                .as_deref(),
+            Some("txt" | "html" | "htm" | "md" | "log" | "xml")
+        ) {
+            files += 1;
+            bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    (files, bytes)
+}
+
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         Err(AppError::Cancelled(
@@ -91,7 +221,8 @@ impl IndexedProcessor {
         self.siphon_batches_controlled(source, store, &never_cancel, on_batch)
             .await
     }
-pub async fn siphon_batches_controlled<F>(
+
+    pub async fn siphon_batches_controlled<F>(
         &self,
         source: &IndexSource,
         store: &AppStorage,

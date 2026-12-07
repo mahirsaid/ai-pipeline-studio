@@ -476,9 +476,9 @@ where
                     let reader = reader_res
                         .as_mut()
                         .map_err(|e| AppError::Model(e.to_string()))?;
-                    let qtensor = content.tensor(reader, name, &Device::Cpu).map_err(|e| {
-                        AppError::Model(format!("Tensor '{name}' read error: {e}"))
-                    })?;
+                    let qtensor = content
+                        .tensor(reader, name, &Device::Cpu)
+                        .map_err(|e| AppError::Model(format!("Tensor '{name}' read error: {e}")))?;
                     let vals = qtensor
                         .dequantize(&Device::Cpu)
                         .and_then(|t| t.flatten_all())
@@ -503,8 +503,16 @@ where
     Ok(WeightDistributionStats {
         scanned_tensors,
         scanned_weights: total_count,
-        min_weight: if global_min.is_finite() { global_min } else { 0.0 },
-        max_weight: if global_max.is_finite() { global_max } else { 0.0 },
+        min_weight: if global_min.is_finite() {
+            global_min
+        } else {
+            0.0
+        },
+        max_weight: if global_max.is_finite() {
+            global_max
+        } else {
+            0.0
+        },
         mean_weight: mean,
         std_dev,
         sparsity_rate_pct: if total_count > 0 {
@@ -517,7 +525,7 @@ where
         } else {
             0.0
         },
-        
+
         nan_inf_count: total_nan_inf,
         threads_used: burst_threads.max(worker_threads),
         elapsed_ms: scan_start.elapsed().as_millis(),

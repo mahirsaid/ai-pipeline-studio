@@ -32,22 +32,19 @@ impl AppStorage {
             .map_err(|e| AppError::Storage(e.to_string()))?;
 
         let rows = stmt
-            .query_map(
-                params![stage_json, limit as i64, offset as i64],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, f32>(5)?,
-                        row.get::<_, f32>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?,
-                    ))
-                },
-            )
+            .query_map(params![stage_json, limit as i64, offset as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, f32>(5)?,
+                    row.get::<_, f32>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })
             .map_err(|e| AppError::Storage(e.to_string()))?;
 
         let mut records = Vec::new();
@@ -65,10 +62,8 @@ impl AppStorage {
             ) = row.map_err(|e| AppError::Storage(e.to_string()))?;
 
             let id = Uuid::parse_str(&id_str).map_err(|e| AppError::Storage(e.to_string()))?;
-            let categories: Vec<String> =
-                serde_json::from_str(&cats_json).unwrap_or_default();
-            let flags: Vec<String> =
-                serde_json::from_str(&flags_json).unwrap_or_default();
+            let categories: Vec<String> = serde_json::from_str(&cats_json).unwrap_or_default();
+            let flags: Vec<String> = serde_json::from_str(&flags_json).unwrap_or_default();
 
             records.push(DataRecord {
                 id,

@@ -1,4 +1,3 @@
-
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -217,4 +216,8 @@ pub struct ActiveRuntimeStatus {
     pub gpu_runtime_version: Option<String>,
     pub active_install_path: Option<String>,
     pub note: String,
+    #[serde(default)]
+    pub detected_devices: Vec<String>,
+    #[serde(default)]
+    pub runtime_diagnostic: Option<String>,
 }

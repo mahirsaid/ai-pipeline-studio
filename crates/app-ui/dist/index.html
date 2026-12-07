@@ -8,13 +8,21 @@
 </head>
 <body>
   <div class="app-shell">
-    <nav class="glass-panel" aria-label="Workspace Navigation">
+    <div class="shell-topbar">
+      <button class="nav-btn sidebar-toggle-btn" id="btn-toggle-sidebar" aria-expanded="true" aria-controls="sidebar-nav">
+        &#9776; Hide Panel
+      </button>
+    </div>
+
+    <nav class="glass-panel" id="sidebar-nav" aria-label="Workspace Navigation">
       <h2 style="margin-top:0">Pipeline Studio</h2>
       <button class="nav-btn active-tab" id="tab-workspace">Workspace</button>
+      <button class="nav-btn" id="tab-hub">Model Hub (HF / Ollama / GH)</button>
       <button class="nav-btn" id="tab-settings">Settings &amp; Runtimes</button>
       <hr style="border:none;border-top:1px solid var(--glass-border);margin:10px 0;" />
       <button class="nav-btn" id="btn-popout">Machine Capability Pop-Out</button>
       <button class="nav-btn" id="btn-check-updates">Check Runtime Updates</button>
+      <button class="nav-btn" id="btn-open-data-dir">Open Location</button>
       <div id="runtime-status" aria-live="polite" style="font-size:0.82rem;color:var(--text-muted);margin-top:10px;">
         Checking runtimes on boot...
       </div>
@@ -43,14 +51,17 @@
           <button class="nav-btn" id="btn-discard-pipeline" style="width:auto;margin:0">Discard</button>
         </div>
 
-        <div id="graph-view" class="compact-progress-row">
-          <div style="flex:1;min-width:180px;">
+        <div id="graph-view" class="compact-progress-row" hidden>
+          <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px;">
+            <div class="stacked-bar" style="height:10px;" role="progressbar" aria-label="Remaining workload progress">
+              <div class="seg-progress" id="bar-progress" style="width:0%"></div>
+            </div>
             <div class="stacked-bar" role="img" aria-label="Usable vs dirty data ratio">
               <div class="seg-usable" id="bar-usable" style="width:0%"></div>
               <div class="seg-dirty" id="bar-dirty" style="width:0%"></div>
             </div>
-            <div id="chart-readout" style="font-size:0.78rem;color:var(--text-muted);margin-top:5px;">
-              CPU: --% | Usable: 0.0% | Processed: 0
+            <div id="chart-readout" style="font-size:0.78rem;color:var(--text-muted);">
+              Remaining: -- | CPU: --%
             </div>
           </div>
           <canvas id="cpu-stock-chart" class="mini-sparkline" width="144" height="38" aria-label="Compact CPU processing indicator"></canvas>
@@ -61,6 +72,7 @@
           <input id="source-path" readonly placeholder="No data source selected..." style="flex:1;min-width:220px;padding:9px;border-radius:8px;border:1px solid var(--glass-border);background:rgba(0,0,0,0.25);color:var(--text-main);" />
           <button class="nav-btn" id="btn-browse-data" style="width:auto;margin:0">Browse File (.txt, .json, .csv, .xlsx, .db)</button>
           <button class="nav-btn" id="btn-browse-folder" style="width:auto;margin:0">Browse Folder</button>
+          <button class="nav-btn" id="btn-clear-source" style="width:auto;margin:0" hidden>Clear</button>
           <button class="primary-btn" id="btn-run-pipeline" style="width:auto;margin:0">Run Pipeline</button>
           <button class="danger-btn" id="btn-cancel-pipeline" hidden disabled>Abort / Save</button>
         </div>
@@ -101,6 +113,10 @@
             <button class="primary-btn" id="btn-load-model" style="margin:0;flex:1;">Inspect Model Internals</button>
             <button class="danger-btn" id="btn-cancel-model" hidden disabled>Abort Scan</button>
           </div>
+          <div id="reload-model-banner" class="reload-banner" hidden>
+            <span>Settings changed — reload model to apply updated config &amp; diagnostics.</span>
+            <button class="primary-btn" id="btn-reload-model" style="width:auto;margin:0;padding:6px 12px;">Reload Model</button>
+          </div>
           <div id="model-checklist" aria-live="polite" style="font-size:0.84rem;margin:10px 0;display:grid;gap:4px;">
             <div id="step-1">&#9711; 1. Parse Model Header &amp; Metadata</div>
             <div id="step-2">&#9711; 2. Map Neural Network Topology</div>
@@ -124,11 +140,17 @@
           <pre id="ingest-info" style="font-size:0.8rem;color:var(--text-muted);white-space:pre-wrap;margin-top:8px;"></pre>
 
           <hr style="border:none;border-top:1px solid var(--glass-border);margin:12px 0;" />
-          <div style="display:flex;gap:8px;align-items:center;">
-            <input id="model-prompt-input" class="text-input" placeholder="Test GGUF prompt on active CPU/GPU runtime..." style="flex:1;" />
-            <button class="primary-btn" id="btn-run-model-prompt" style="width:auto;margin:0;">Run Model</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <strong style="font-size:0.86rem;">Model Prompt Chat (Active CPU/GPU Runtime)</strong>
+            <button class="nav-btn" id="btn-clear-chat" style="width:auto;margin:0;padding:5px 10px;font-size:0.76rem;">Clear Chat</button>
           </div>
-          <pre id="model-prompt-output" style="font-size:0.8rem;color:var(--text-muted);white-space:pre-wrap;margin-top:8px;"></pre>
+          <div id="model-chat-thread" class="chat-thread" aria-live="polite">
+            <div class="chat-empty">Load a .gguf model and send a prompt below (Enter to send, Shift+Enter for newline).</div>
+          </div>
+          <div class="chat-composer">
+            <textarea id="model-prompt-input" class="text-input chat-textarea" rows="2" placeholder="Ask the loaded GGUF model... (Enter to send, Shift+Enter for newline)"></textarea>
+            <button class="primary-btn" id="btn-run-model-prompt" style="width:auto;margin:0;align-self:flex-end;">Send</button>
+          </div>
         </div>
 
         <div class="glass-panel">
@@ -168,14 +190,78 @@
       </section>
     </main>
 
+    <main id="view-hub" hidden style="display:flex;flex-direction:column;gap:14px;">
+      <section class="glass-panel">
+        <h3 style="margin-top:0">Model Explorer (Hugging Face, Ollama &amp; GitHub)</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <select id="hub-source" class="select-input" aria-label="Model Source">
+            <option value="all">All (HF + Ollama + GitHub)</option>
+            <option value="huggingface">Hugging Face</option>
+            <option value="ollama">Ollama Library</option>
+            <option value="github">GitHub (Model-Verified)</option>
+          </select>
+          <select id="hub-format" class="select-input" aria-label="Model Format Filter">
+            <option value="gguf">GGUF (.gguf)</option>
+            <option value="all">All Supported (.gguf, .safetensors, .onnx)</option>
+            <option value="safetensors">Safetensors (.safetensors)</option>
+            <option value="onnx">ONNX (.onnx)</option>
+          </select>
+          <input id="hub-query" class="text-input" placeholder="Search open models (e.g. qwen2.5, llama3.2, mistral, phi)..." style="flex:1;min-width:220px;" />
+          <button class="primary-btn" id="btn-hub-search" style="width:auto;margin:0;">Search Online</button>
+        </div>
+
+        <div id="hub-status" aria-live="polite" style="font-size:0.84rem;color:var(--accent);margin-top:8px;">
+          Search Hugging Face, Ollama, or GitHub (GitHub repos are crawled behind the scenes to verify usable model files only).
+        </div>
+
+        <div id="hub-dl-box" hidden style="margin-top:10px;padding:10px;border-radius:10px;background:rgba(8,12,20,0.48);border:1px solid var(--glass-border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+            <span id="hub-dl-label" style="font-size:0.82rem;color:var(--text-main);">Downloading...</span>
+            <button class="danger-btn compact" id="btn-hub-cancel-dl">Abort Download</button>
+          </div>
+          <div class="stacked-bar" style="height:10px;">
+            <div class="seg-progress" id="hub-dl-bar" style="width:0%"></div>
+          </div>
+        </div>
+
+        <div id="hub-results-list" class="runtime-list" style="max-height:260px;"></div>
+      </section>
+
+      <section class="glass-panel" id="hub-files-panel" hidden>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <h3 id="hub-files-title" style="margin:0">Available Model Files</h3>
+          <button class="nav-btn" id="btn-hub-close-files" style="width:auto;margin:0;">Close</button>
+        </div>
+        <div id="hub-files-list" class="runtime-list" style="max-height:240px;"></div>
+      </section>
+
+      <section class="glass-panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div>
+            <h3 style="margin:0">Downloaded Models in App Folder</h3>
+            <div id="hub-models-dir" style="font-size:0.78rem;color:var(--text-muted);margin-top:3px;"></div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="nav-btn" id="btn-refresh-local-models" style="width:auto;margin:0;">Refresh</button>
+            <button class="nav-btn" id="btn-hub-open-dir" style="width:auto;margin:0;">Open Location</button>
+          </div>
+        </div>
+        <div id="local-models-list" class="runtime-list" style="max-height:220px;"></div>
+      </section>
+    </main>
+
     <main id="view-settings" hidden style="display:flex;flex-direction:column;gap:14px;">
       <section class="glass-panel">
         <h3 style="margin-top:0">Compute Device, CPU Cores &amp; Memory Protection</h3>
+        <div id="settings-reload-banner" class="reload-banner" hidden style="margin-top:10px;">
+          <span>Settings changed while a model is loaded — reload model in Workspace.</span>
+          <button class="primary-btn" id="btn-settings-reload-model" style="width:auto;margin:0;padding:6px 12px;">Reload Model</button>
+        </div>
 
         <div class="setting-row">
           <div>
             <strong>Compute Backend (CPU / GPU Switch)</strong>
-            <div style="font-size:0.78rem;color:var(--text-muted);">Auto prefers your installed GPU runtime when a &ge;2 GB GPU is detected.</div>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Auto prefers your installed GPU runtime when a &ge;1 GB GPU is detected.</div>
           </div>
           <select id="cfg-compute-device" class="select-input" aria-label="Compute Backend">
             <option value="Auto">Auto (GPU if available)</option>
@@ -186,8 +272,28 @@
 
         <div class="setting-row">
           <div>
+            <strong>Preferred GPU Runtime</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Choose CUDA (NVIDIA) or Vulkan (AMD Radeon &amp; NVIDIA) when both are installed.</div>
+          </div>
+          <select id="cfg-gpu-backend" class="select-input" aria-label="Preferred GPU Runtime">
+            <option value="Auto">Auto (CUDA first, then Vulkan)</option>
+            <option value="Cuda">NVIDIA CUDA</option>
+            <option value="Vulkan">Vulkan (AMD / NVIDIA)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>GPU Adapter Index (Optional)</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Leave blank for default GPU, or enter 0 / 1 on dual-GPU laptops.</div>
+          </div>
+          <input type="number" id="cfg-gpu-index" class="text-input" placeholder="Auto" min="0" max="8" style="width:110px;" />
+        </div>
+
+        <div class="setting-row">
+          <div>
             <strong>Auto Core Scaling (50% base &rarr; 75% burst)</strong>
-            <div style="font-size:0.78rem;color:var(--text-muted);">Uncheck to manually lock exact worker thread count.</div>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Uncheck to manually lock exact worker thread count (up to 100%).</div>
           </div>
           <input type="checkbox" id="cfg-auto-cores" checked />
         </div>
@@ -195,9 +301,17 @@
         <div class="setting-row">
           <div>
             <strong>Allocated CPU Threads: <span id="cfg-threads-label">Auto</span></strong>
-            <div style="font-size:0.78rem;color:var(--text-muted);">Controls Rayon/pipeline workers without starving Windows.</div>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Controls pipeline workers &amp; llama.cpp generation threads (-t).</div>
           </div>
           <input type="range" id="cfg-threads-slider" min="1" max="24" value="12" disabled style="width:200px;" />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>Allow Full CPU Override</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Prevent auto-throttling from lowering your manual thread count under load.</div>
+          </div>
+          <input type="checkbox" id="cfg-allow-override" />
         </div>
 
         <div class="setting-row">
@@ -211,7 +325,7 @@
         <div class="setting-row">
           <div>
             <strong>RAM Guard Protection</strong>
-            <div style="font-size:0.78rem;color:var(--text-muted);">Automatically throttle/pause before heavy allocations if free RAM gets low.</div>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Automatically throttle/pause before heavy allocations if free RAM drops below floor.</div>
           </div>
           <input type="checkbox" id="cfg-ram-guard" checked />
         </div>
@@ -230,6 +344,88 @@
         </div>
         <div id="settings-runtime-summary" class="resource-pill" style="margin-top:10px;">
           Checking installed CPU/GPU runtimes...
+        </div>
+      </section>
+
+      <section class="glass-panel">
+        <h3 style="margin-top:0">Model Inference, Sampling &amp; KV Cache Settings</h3>
+
+        <div class="settings-grid">
+          <label class="setting-field">
+            <span>Temperature (0.0 – 2.0)</span>
+            <input type="number" id="inf-temp" class="text-input" value="0.7" min="0" max="2" step="0.05" />
+          </label>
+          <label class="setting-field">
+            <span>Top-P (0.0 – 1.0)</span>
+            <input type="number" id="inf-top-p" class="text-input" value="0.9" min="0" max="1" step="0.05" />
+          </label>
+          <label class="setting-field">
+            <span>Top-K (0 – 200)</span>
+            <input type="number" id="inf-top-k" class="text-input" value="40" min="0" max="200" step="1" />
+          </label>
+          <label class="setting-field">
+            <span>Min-P (0.0 – 1.0)</span>
+            <input type="number" id="inf-min-p" class="text-input" value="0.05" min="0" max="1" step="0.01" />
+          </label>
+          <label class="setting-field">
+            <span>Repeat Penalty (0.8 – 2.0)</span>
+            <input type="number" id="inf-repeat" class="text-input" value="1.1" min="0.8" max="2" step="0.05" />
+          </label>
+          <label class="setting-field">
+            <span>Max Output Tokens (-n)</span>
+            <input type="number" id="inf-max-tokens" class="text-input" value="256" min="16" max="8192" step="32" />
+          </label>
+          <label class="setting-field">
+            <span>Context Size (-c)</span>
+            <input type="number" id="inf-ctx" class="text-input" value="4096" min="512" max="131072" step="512" />
+          </label>
+          <label class="setting-field">
+            <span>Batch Size (-b)</span>
+            <input type="number" id="inf-batch" class="text-input" value="512" min="32" max="4096" step="32" />
+          </label>
+          <label class="setting-field">
+            <span>GPU Layers (-ngl, 0–999)</span>
+            <input type="number" id="inf-ngl" class="text-input" value="99" min="0" max="999" step="1" />
+          </label>
+          <label class="setting-field">
+            <span>Prompt Batch Threads (-tb, blank = match CPU)</span>
+            <input type="number" id="inf-batch-threads" class="text-input" placeholder="Auto" min="1" max="64" step="1" />
+          </label>
+          <label class="setting-field">
+            <span>KV Cache K Type (-ctk)</span>
+            <select id="inf-cache-k" class="select-input">
+              <option value="f16">f16 (Default, highest precision)</option>
+              <option value="q8_0">q8_0 (Saves ~45% KV VRAM)</option>
+              <option value="q4_0">q4_0 (Saves ~70% KV VRAM)</option>
+            </select>
+          </label>
+          <label class="setting-field">
+            <span>KV Cache V Type (-ctv)</span>
+            <select id="inf-cache-v" class="select-input">
+              <option value="f16">f16 (Default, highest precision)</option>
+              <option value="q8_0">q8_0 (Saves ~45% KV VRAM)</option>
+              <option value="q4_0">q4_0 (Saves ~70% KV VRAM)</option>
+            </select>
+          </label>
+        </div>
+<div class="setting-row">
+          <div>
+            <strong>Auto Memory Fit (--fit)</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);">Uncheck to pass <code>--fit off</code> if llama.cpp fails memory fitting on a valid GGUF.</div>
+          </div>
+          <input type="checkbox" id="inf-memory-fit" checked />
+        </div>
+
+        <div style="margin-top:10px;">
+          <label class="setting-field">
+            <span>System Prompt (Optional)</span>
+            <input id="inf-system-prompt" class="text-input" placeholder="You are a helpful AI assistant..." />
+          </label>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap;">
+          <button class="primary-btn" id="btn-save-inference" style="width:auto;margin:0;">Save Inference &amp; Cache Settings</button>
+          <span id="inference-saved-msg" style="font-size:0.84rem;color:var(--good);"></span>
         </div>
       </section>
 

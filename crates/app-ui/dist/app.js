@@ -7,48 +7,132 @@ let feedbackOffset = 0;
 const FEEDBACK_PAGE_SIZE = 15;
 let isPipelineRunning = false;
 let isModelScanning = false;
+let hasChosenOrRunningSource = false;
 
 const MAX_CHART_POINTS = 32;
 const cpuHistory = [];
 let latestUsablePct = 0;
 let latestProcessed = 0;
+let latestRemaining = 0;
+let latestTotalEstimated = 0;
+let latestRemainingBytes = 0;
+let latestProgressPct = 0;
 let latestCpuPct = 0;
 let maxLogicalCores = 24;
 
-function switchTab(tab) {
-  const wsView = document.getElementById("view-workspace");
-  const stView = document.getElementById("view-settings");
-  const wsBtn = document.getElementById("tab-workspace");
-  const stBtn = document.getElementById("tab-settings");
-  const isSettings = tab === "settings";
-  if (wsView) wsView.hidden = isSettings;
-  if (stView) stView.hidden = !isSettings;
-  wsBtn?.classList.toggle("active-tab", !isSettings);
-  stBtn?.classList.toggle("active-tab", isSettings);
-  if (isSettings) {
-    loadSettingsUI();
-    refreshActiveRuntimeStatus();
-  } else {
+function formatBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (b <= 0) return "0 B";
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function syncTopProgressVisibility() {
+  const gv = document.getElementById("graph-view");
+  const nv = document.getElementById("numeric-view");
+  const clearBtn = document.getElementById("btn-clear-source");
+  if (gv) gv.hidden = !(hasChosenOrRunningSource && graphMode);
+  if (nv) nv.hidden = !(hasChosenOrRunningSource && !graphMode);
+  if (clearBtn) clearBtn.hidden = !(hasChosenOrRunningSource && !isPipelineRunning);
+  if (hasChosenOrRunningSource && graphMode) {
     drawMiniSparkline();
   }
 }
 
-document.getElementById("tab-workspace")?.addEventListener("click", () => switchTab("workspace"));
-document.getElementById("tab-settings")?.addEventListener("click", () => switchTab("settings"));
+let loadedModelPath = null;
 
+function setReloadBannerVisible(visible) {
+  const show = Boolean(visible && loadedModelPath);
+  const wsBanner = document.getElementById("reload-model-banner");
+  const stBanner = document.getElementById("settings-reload-banner");
+  if (wsBanner) wsBanner.hidden = !show;
+  if (stBanner) stBanner.hidden = !show;
+}
+
+function switchTab(tab) {
+  const wsView = document.getElementById("view-workspace");
+  const hubView = document.getElementById("view-hub");
+  const stView = document.getElementById("view-settings");
+  const wsBtn = document.getElementById("tab-workspace");
+  const hubBtn = document.getElementById("tab-hub");
+  const stBtn = document.getElementById("tab-settings");
+
+  if (wsView) wsView.hidden = tab !== "workspace";
+  if (hubView) hubView.hidden = tab !== "hub";
+  if (stView) stView.hidden = tab !== "settings";
+  wsBtn?.classList.toggle("active-tab", tab === "workspace");
+  hubBtn?.classList.toggle("active-tab", tab === "hub");
+  stBtn?.classList.toggle("active-tab", tab === "settings");
+
+  if (tab === "settings") {
+    loadSettingsUI();
+    refreshActiveRuntimeStatus();
+  } else if (tab === "hub") {
+    refreshLocalModels();
+  } else {
+    syncTopProgressVisibility();
+  }
+}
+
+document.getElementById("tab-workspace")?.addEventListener("click", () => switchTab("workspace"));
+document.getElementById("tab-hub")?.addEventListener("click", () => switchTab("hub"));
+document.getElementById("tab-settings")?.addEventListener("click", () => switchTab("settings"));
+function applySidebarState(collapsed) {
+  const shell = document.querySelector(".app-shell");
+  const nav = document.getElementById("sidebar-nav");
+  const btn = document.getElementById("btn-toggle-sidebar");
+  if (!shell || !nav || !btn) return;
+
+  nav.hidden = collapsed;
+  shell.classList.toggle("sidebar-collapsed", collapsed);
+  btn.setAttribute("aria-expanded", String(!collapsed));
+  btn.textContent = collapsed ? "☰ Show Panel" : "☰ Hide Panel";
+}
+
+let isSidebarCollapsed = false;
+try {
+  isSidebarCollapsed = localStorage.getItem("sidebarCollapsed") === "true";
+} catch (_) {}
+applySidebarState(isSidebarCollapsed);
+
+document.getElementById("btn-toggle-sidebar")?.addEventListener("click", () => {
+  isSidebarCollapsed = !isSidebarCollapsed;
+  try {
+    localStorage.setItem("sidebarCollapsed", String(isSidebarCollapsed));
+  } catch (_) {}
+  applySidebarState(isSidebarCollapsed);
+});
 function pushChartSample(cpuPct) {
   cpuHistory.push(Math.max(0, Math.min(100, cpuPct)));
   if (cpuHistory.length > MAX_CHART_POINTS) cpuHistory.shift();
-  drawMiniSparkline();
+  if (hasChosenOrRunningSource && graphMode) {
+    drawMiniSparkline();
+  }
+}
+
+function renderProgressReadout() {
+  const readout = document.getElementById("chart-readout");
+  const numView = document.getElementById("numeric-view");
+  const bytesPart = latestRemainingBytes > 0 ? ` (${formatBytes(latestRemainingBytes)} left)` : "";
+  const remText = isPipelineRunning
+    ? `Remaining: ${latestRemaining} / ${latestTotalEstimated}${bytesPart} — ${latestProgressPct.toFixed(1)}%`
+    : `Queued to process: ${latestRemaining} item(s)${bytesPart}`;
+
+  if (readout) {
+    readout.textContent =
+      `${remText} | Usable: ${latestUsablePct.toFixed(1)}% | CPU: ${latestCpuPct.toFixed(0)}%`;
+  }
+  if (numView) {
+    numView.textContent =
+      `${remText} | Processed: ${latestProcessed} | Usable: ${latestUsablePct.toFixed(1)}%`;
+  }
 }
 
 function drawMiniSparkline() {
+  renderProgressReadout();
   const canvas = document.getElementById("cpu-stock-chart");
-  const readout = document.getElementById("chart-readout");
-  if (readout) {
-    readout.textContent =
-      `CPU: ${latestCpuPct.toFixed(0)}% | Usable: ${latestUsablePct.toFixed(1)}% | Processed: ${latestProcessed}`;
-  }
   if (!canvas || canvas.offsetParent === null) return;
 
   const dpr = window.devicePixelRatio || 1;
@@ -119,6 +203,7 @@ function setPipelineRunning(running) {
     cancelBtn.hidden = !running;
     cancelBtn.disabled = !running;
   }
+  syncTopProgressVisibility();
 }
 
 function setModelScanning(scanning) {
@@ -200,30 +285,79 @@ function updateStatsView(snap) {
   const usablePct = snap.usable_percentage || 0;
   latestUsablePct = usablePct;
   latestProcessed = snap.total_records || 0;
-  const dirtyPct = Math.max(0, 100 - usablePct);
+  latestTotalEstimated = snap.total_estimated_records || latestProcessed;
+  latestRemaining = snap.remaining_records ?? Math.max(0, latestTotalEstimated - latestProcessed);
+  latestRemainingBytes = snap.remaining_bytes || 0;
+  latestProgressPct = snap.progress_pct || 0;
+
+  const barProg = document.getElementById("bar-progress");
+  if (barProg) barProg.style.width = `${Math.max(0, Math.min(100, latestProgressPct)).toFixed(1)}%`;
+
+  const dirtyPct = latestProcessed > 0 ? Math.max(0, 100 - usablePct) : 0;
   const barUsable = document.getElementById("bar-usable");
   const barDirty = document.getElementById("bar-dirty");
   if (barUsable && barDirty) {
-    barUsable.style.width = `${usablePct.toFixed(1)}%`;
+    barUsable.style.width = `${(latestProcessed > 0 ? usablePct : 0).toFixed(1)}%`;
     barDirty.style.width = `${dirtyPct.toFixed(1)}%`;
   }
-  const numView = document.getElementById("numeric-view");
-  if (numView) {
-    numView.textContent =
-      `Total: ${snap.total_records} | Usable English: ${snap.usable_count} (${usablePct.toFixed(1)}%) | ` +
-      `Dirty/Wasted: ${snap.dirty_wasted_count} | Avg Readability: ${(snap.avg_readability * 100).toFixed(1)}%`;
-  }
+  renderProgressReadout();
   drawMiniSparkline();
 }
 
+async function previewChosenSource(chosen) {
+  hasChosenOrRunningSource = true;
+  latestProcessed = 0;
+  latestUsablePct = 0;
+  latestProgressPct = 0;
+  latestRemaining = 0;
+  latestTotalEstimated = 0;
+  latestRemainingBytes = 0;
+  const barProg = document.getElementById("bar-progress");
+  const barUsable = document.getElementById("bar-usable");
+  const barDirty = document.getElementById("bar-dirty");
+  if (barProg) barProg.style.width = "0%";
+  if (barUsable) barUsable.style.width = "0%";
+  if (barDirty) barDirty.style.width = "0%";
+
+  try {
+    const prev = await invoke("preview_data_source", { sourcePath: chosen });
+    latestTotalEstimated = prev.estimated_records || 0;
+    latestRemaining = latestTotalEstimated;
+    latestRemainingBytes = prev.total_bytes || 0;
+  } catch (_) {}
+  syncTopProgressVisibility();
+  renderProgressReadout();
+}
+
+function clearChosenSource() {
+  const input = document.getElementById("source-path");
+  if (input) input.value = "";
+  hasChosenOrRunningSource = false;
+  latestProcessed = 0;
+  latestRemaining = 0;
+  latestTotalEstimated = 0;
+  latestRemainingBytes = 0;
+  latestProgressPct = 0;
+  syncTopProgressVisibility();
+}
+
+document.getElementById("btn-clear-source")?.addEventListener("click", () => {
+  clearChosenSource();
+  setStatus("Idle — select a Hister DB, Excel/CSV, JSON/JSONL file, or folder.");
+});
 async function refreshActiveRuntimeStatus() {
   if (!invoke) return;
   try {
     const st = await invoke("get_active_runtime_status");
+    const devLine = st.detected_devices?.length
+      ? `\nDevices: ${st.detected_devices.join(" | ")}`
+      : "";
+    const diagLine = st.runtime_diagnostic ? `\n⚠ ${st.runtime_diagnostic}` : "";
     const text =
       `Backend: ${st.active_backend}\n` +
       `CPU Runtime: ${st.cpu_runtime_version || "Built-in"}\n` +
-      `GPU Runtime: ${st.gpu_runtime_version || (st.gpu_available ? "Not installed" : "No >=2GB GPU")}`;
+      `GPU Runtime: ${st.gpu_runtime_version || (st.gpu_available ? "Not installed" : "No >=1GB GPU")}${devLine}${diagLine}`;
+
     const pill = document.getElementById("active-runtime-pill");
     if (pill) {
       pill.textContent = text;
@@ -240,16 +374,30 @@ async function refreshActiveRuntimeStatus() {
 async function loadSettingsUI() {
   if (!invoke) return;
   try {
-    const cfg = await invoke("get_resource_settings");
+    const [cfg, inf] = await Promise.all([
+      invoke("get_resource_settings"),
+      invoke("get_inference_settings"),
+    ]);
+
     const computeSel = document.getElementById("cfg-compute-device");
+    const gpuBackendSel = document.getElementById("cfg-gpu-backend");
+    const gpuIdxInput = document.getElementById("cfg-gpu-index");
     const autoChk = document.getElementById("cfg-auto-cores");
     const slider = document.getElementById("cfg-threads-slider");
     const label = document.getElementById("cfg-threads-label");
+    const overrideChk = document.getElementById("cfg-allow-override");
     const burstChk = document.getElementById("cfg-allow-burst");
     const ramChk = document.getElementById("cfg-ram-guard");
     const minRam = document.getElementById("cfg-min-ram");
 
     if (computeSel && cfg.compute_device) computeSel.value = cfg.compute_device;
+    if (gpuBackendSel && cfg.gpu_backend) gpuBackendSel.value = cfg.gpu_backend;
+    if (gpuIdxInput) {
+      gpuIdxInput.value =
+        cfg.gpu_device_index !== null && cfg.gpu_device_index !== undefined
+          ? String(cfg.gpu_device_index)
+          : "";
+    }
     if (slider) {
       slider.max = String(maxLogicalCores);
       slider.value = String(cfg.max_cpu_threads ?? Math.max(1, Math.floor(maxLogicalCores / 2)));
@@ -258,9 +406,32 @@ async function loadSettingsUI() {
     if (autoChk) autoChk.checked = isAuto;
     if (slider) slider.disabled = isAuto;
     if (label) label.textContent = isAuto ? `Auto (50%–75% of ${maxLogicalCores})` : `${cfg.max_cpu_threads} / ${maxLogicalCores}`;
+    if (overrideChk) overrideChk.checked = !!cfg.allow_full_cpu_override;
     if (burstChk) burstChk.checked = !!cfg.allow_burst;
     if (ramChk) ramChk.checked = !!cfg.ram_guard_enabled;
     if (minRam) minRam.value = String(cfg.min_free_ram_mb ?? 1536);
+
+    if (inf) {
+      const setVal = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.value = String(v ?? "");
+      };
+      setVal("inf-temp", inf.temperature);
+      setVal("inf-top-p", inf.top_p);
+      setVal("inf-top-k", inf.top_k);
+      setVal("inf-min-p", inf.min_p);
+      setVal("inf-repeat", inf.repeat_penalty);
+      setVal("inf-max-tokens", inf.max_tokens);
+      setVal("inf-ctx", inf.context_size);
+      setVal("inf-batch", inf.batch_size);
+      setVal("inf-ngl", inf.gpu_layers);
+      setVal("inf-batch-threads", inf.prompt_batch_threads ?? "");
+      setVal("inf-cache-k", inf.cache_type_k || "f16");
+      setVal("inf-cache-v", inf.cache_type_v || "f16");
+      setVal("inf-system-prompt", inf.system_prompt || "");
+      const fitChk = document.getElementById("inf-memory-fit");
+      if (fitChk) fitChk.checked = inf.memory_fit !== false;
+    }
   } catch (err) {
     showErrorModal("Load Settings Error", err);
   }
@@ -285,8 +456,12 @@ document.getElementById("cfg-threads-slider")?.addEventListener("input", (e) => 
 
 document.getElementById("btn-save-settings")?.addEventListener("click", async () => {
   const computeDevice = document.getElementById("cfg-compute-device")?.value || "Auto";
+  const gpuBackend = document.getElementById("cfg-gpu-backend")?.value || "Auto";
+  const gpuIdxRaw = document.getElementById("cfg-gpu-index")?.value?.trim() || "";
+  const gpuDeviceIndex = gpuIdxRaw === "" ? null : Math.max(0, Math.floor(Number(gpuIdxRaw)));
   const isAuto = document.getElementById("cfg-auto-cores")?.checked ?? true;
   const sliderVal = Number(document.getElementById("cfg-threads-slider")?.value || 1);
+  const allowFullOverride = document.getElementById("cfg-allow-override")?.checked ?? false;
   const allowBurst = document.getElementById("cfg-allow-burst")?.checked ?? true;
   const ramGuard = document.getElementById("cfg-ram-guard")?.checked ?? true;
   const minRam = Number(document.getElementById("cfg-min-ram")?.value || 1536);
@@ -300,17 +475,59 @@ document.getElementById("btn-save-settings")?.addEventListener("click", async ()
         ram_guard_enabled: ramGuard,
         min_free_ram_mb: Math.max(512, Math.floor(minRam)),
         compute_device: computeDevice,
+        gpu_backend: gpuBackend,
+        gpu_device_index: Number.isFinite(gpuDeviceIndex) ? gpuDeviceIndex : null,
+        allow_full_cpu_override: allowFullOverride,
       },
     });
     if (msgEl) {
       msgEl.textContent = saved.max_cpu_threads
-        ? `Applied: ${saved.compute_device} mode, ${saved.max_cpu_threads} thread(s).`
-        : `Applied: ${saved.compute_device} mode, Auto cores.`;
+        ? `Saved: ${saved.compute_device} (${saved.gpu_backend}), ${saved.max_cpu_threads} thread(s)${saved.allow_full_cpu_override ? " [Locked]" : ""}.`
+        : `Saved: ${saved.compute_device} (${saved.gpu_backend}), Auto cores.`;
     }
     await pollResources();
     await refreshActiveRuntimeStatus();
+    if (loadedModelPath) setReloadBannerVisible(true);
   } catch (err) {
     showErrorModal("Save Settings Error", err);
+  }
+});
+
+document.getElementById("btn-save-inference")?.addEventListener("click", async () => {
+  const msgEl = document.getElementById("inference-saved-msg");
+  const num = (id, fallback) => {
+    const v = Number(document.getElementById(id)?.value);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const btRaw = document.getElementById("inf-batch-threads")?.value?.trim() || "";
+  const batchThreads = btRaw === "" ? null : Math.max(1, Math.floor(Number(btRaw)));
+
+  try {
+    const saved = await invoke("save_inference_settings", {
+      settings: {
+        temperature: num("inf-temp", 0.7),
+        top_p: num("inf-top-p", 0.9),
+        top_k: Math.floor(num("inf-top-k", 40)),
+        min_p: num("inf-min-p", 0.05),
+        repeat_penalty: num("inf-repeat", 1.1),
+        max_tokens: Math.floor(num("inf-max-tokens", 256)),
+        context_size: Math.floor(num("inf-ctx", 4096)),
+        batch_size: Math.floor(num("inf-batch", 512)),
+        gpu_layers: Math.floor(num("inf-ngl", 99)),
+        cache_type_k: document.getElementById("inf-cache-k")?.value || "f16",
+        cache_type_v: document.getElementById("inf-cache-v")?.value || "f16",
+        prompt_batch_threads: Number.isFinite(batchThreads) ? batchThreads : null,
+        memory_fit: document.getElementById("inf-memory-fit")?.checked ?? true,
+        system_prompt: document.getElementById("inf-system-prompt")?.value || "",
+      },
+    });
+    if (msgEl) {
+      msgEl.textContent =
+        `Saved: Temp ${saved.temperature}, Ctx ${saved.context_size}, KV ${saved.cache_type_k}/${saved.cache_type_v}, NGL ${saved.gpu_layers}.`;
+    }
+    if (loadedModelPath) setReloadBannerVisible(true);
+  } catch (err) {
+    showErrorModal("Save Inference Settings Error", err);
   }
 });
 
@@ -556,6 +773,17 @@ async function refreshResumableBanner() {
     if (info) {
       banner.hidden = false;
       txt.textContent = `Saved progress: ${info.records_processed} processed, ${info.remaining_staged} staged (${info.source_path})`;
+      hasChosenOrRunningSource = true;
+      latestProcessed = info.records_processed || 0;
+      latestRemaining = info.remaining_staged || 0;
+      latestTotalEstimated = latestProcessed + latestRemaining;
+      latestProgressPct = latestTotalEstimated > 0
+        ? (latestProcessed / latestTotalEstimated) * 100
+        : 0;
+      const barProg = document.getElementById("bar-progress");
+      if (barProg) barProg.style.width = `${latestProgressPct.toFixed(1)}%`;
+      syncTopProgressVisibility();
+      renderProgressReadout();
     } else {
       banner.hidden = true;
     }
@@ -589,13 +817,12 @@ setInterval(pollResources, 1500);
 invoke?.("unpack_saved_runtimes").catch(() => {}).finally(() => refreshActiveRuntimeStatus());
 refreshResumableBanner();
 refreshFeedbackQueue();
+syncTopProgressVisibility();
 
 document.getElementById("btn-toggle-view")?.addEventListener("click", (e) => {
   graphMode = !graphMode;
-  document.getElementById("graph-view").hidden = !graphMode;
-  document.getElementById("numeric-view").hidden = graphMode;
   e.target.textContent = graphMode ? "View: Graph" : "View: Numbers";
-  if (graphMode) drawMiniSparkline();
+  syncTopProgressVisibility();
 });
 
 document.getElementById("btn-popout")?.addEventListener("click", async () => {
@@ -623,7 +850,8 @@ document.getElementById("btn-browse-data")?.addEventListener("click", async () =
     const chosen = await invoke("pick_data_file");
     if (chosen) {
       document.getElementById("source-path").value = chosen;
-      setStatus(`Selected file: ${chosen}`);
+      await previewChosenSource(chosen);
+      setStatus(`Selected file (${latestTotalEstimated} items, ${formatBytes(latestRemainingBytes)}): ${chosen}`);
     }
   } catch (err) {
     setStatus(`Blocked file: ${err}`, true);
@@ -636,7 +864,8 @@ document.getElementById("btn-browse-folder")?.addEventListener("click", async ()
     const chosen = await invoke("pick_data_folder");
     if (chosen) {
       document.getElementById("source-path").value = chosen;
-      setStatus(`Selected folder: ${chosen}`);
+      await previewChosenSource(chosen);
+      setStatus(`Selected folder (${latestTotalEstimated} files, ${formatBytes(latestRemainingBytes)}): ${chosen}`);
     }
   } catch (err) {
     showErrorModal("Folder Selection Error", err);
@@ -651,6 +880,7 @@ document.getElementById("btn-run-pipeline")?.addEventListener("click", async () 
     showErrorModal("No Data Source Selected", msg);
     return;
   }
+  hasChosenOrRunningSource = true;
   setPipelineRunning(true);
   setStatus("Starting data pipeline...");
 
@@ -662,6 +892,7 @@ document.getElementById("btn-run-pipeline")?.addEventListener("click", async () 
     const snap = await invoke("run_data_pipeline", { sourceKind: kind, sourcePath: path });
     updateStatsView(snap);
     setStatus(`Done — ${snap.total_records} records processed (${snap.usable_count} usable, ${snap.dirty_wasted_count} dirty).`);
+    clearChosenSource();
     feedbackOffset = 0;
     await refreshFeedbackQueue();
   } catch (err) {
@@ -682,11 +913,13 @@ document.getElementById("btn-cancel-pipeline")?.addEventListener("click", async 
 });
 
 document.getElementById("btn-resume-pipeline")?.addEventListener("click", async () => {
+  hasChosenOrRunningSource = true;
   setPipelineRunning(true);
   try {
     const snap = await invoke("resume_data_pipeline");
     updateStatsView(snap);
     setStatus(`Resumed & finished — ${snap.total_records} total records.`);
+    clearChosenSource();
     feedbackOffset = 0;
     await refreshFeedbackQueue();
   } catch (err) {
@@ -700,6 +933,7 @@ document.getElementById("btn-resume-pipeline")?.addEventListener("click", async 
 
 document.getElementById("btn-discard-pipeline")?.addEventListener("click", async () => {
   await invoke("discard_resumable_run");
+  clearChosenSource();
   refreshResumableBanner();
   setStatus("Discarded saved staging progress.");
 });
@@ -718,51 +952,70 @@ document.getElementById("btn-cancel-model")?.addEventListener("click", async () 
   await invoke("cancel_model_inspect");
 });
 
-document.getElementById("btn-load-model")?.addEventListener("click", async () => {
-  const path = document.getElementById("model-path").value.trim();
+async function inspectModelPath(path) {
   const infoEl = document.getElementById("model-info");
   if (!path) {
     const msg = "Please browse and select a .gguf, .safetensors, or .onnx file first.";
-    infoEl.textContent = msg;
+    if (infoEl) infoEl.textContent = msg;
     showErrorModal("No Model Selected", msg);
     return;
   }
   setModelScanning(true);
-  infoEl.textContent = "Reading model structure (bounded RAM & CPU)...";
+  if (infoEl) infoEl.textContent = "Reading model structure (bounded RAM & CPU)...";
   appendVerbose(`Inspecting model: ${path}`);
   try {
     const report = await invoke("load_and_inspect_model", { modelPath: path });
-    infoEl.textContent = JSON.stringify({
-      model: report.profile.model_name,
-      arch: report.profile.architecture,
-      layers: report.topology.layer_blocks_detected,
-      neural_network_rate: {
-        attention_pct: report.topology.attention_ratio_pct.toFixed(1),
-        mlp_pct: report.topology.mlp_ratio_pct.toFixed(1),
-        embedding_pct: report.topology.embedding_ratio_pct.toFixed(1),
-        bits_per_weight: report.topology.effective_bits_per_weight.toFixed(2),
-      },
-      weight_distribution: {
-        weights_scanned: report.weights.scanned_weights,
-        mean: report.weights.mean_weight.toFixed(6),
-        std_dev: report.weights.std_dev.toFixed(6),
-        sparsity_pct: report.weights.sparsity_rate_pct.toFixed(2),
-        outlier_pct: report.weights.outlier_rate_pct.toFixed(2),
-        nan_inf: report.weights.nan_inf_count,
-        cpu_threads: report.weights.threads_used,
-        elapsed_ms: report.weights.elapsed_ms,
-      }
-    }, null, 2);
+    loadedModelPath = path;
+    setReloadBannerVisible(false);
+    if (infoEl) {
+      infoEl.textContent = JSON.stringify({
+        model: report.profile.model_name,
+        arch: report.profile.architecture,
+        layers: report.topology.layer_blocks_detected,
+        neural_network_rate: {
+          attention_pct: report.topology.attention_ratio_pct.toFixed(1),
+          mlp_pct: report.topology.mlp_ratio_pct.toFixed(1),
+          embedding_pct: report.topology.embedding_ratio_pct.toFixed(1),
+          bits_per_weight: report.topology.effective_bits_per_weight.toFixed(2),
+        },
+        weight_distribution: {
+          weights_scanned: report.weights.scanned_weights,
+          mean: report.weights.mean_weight.toFixed(6),
+          std_dev: report.weights.std_dev.toFixed(6),
+          sparsity_pct: report.weights.sparsity_rate_pct.toFixed(2),
+          outlier_pct: report.weights.outlier_rate_pct.toFixed(2),
+          nan_inf: report.weights.nan_inf_count,
+          cpu_threads: report.weights.threads_used,
+          elapsed_ms: report.weights.elapsed_ms,
+        }
+      }, null, 2);
+    }
     appendVerbose(`Model inspection complete (${report.weights.threads_used} threads, ${report.weights.elapsed_ms} ms).`);
   } catch (err) {
     const errStr = String(err);
-    infoEl.textContent = `Model load/scan stopped: ${errStr}`;
+    if (infoEl) infoEl.textContent = `Model load/scan stopped: ${errStr}`;
     appendVerbose(`Model scan stopped: ${errStr}`);
     if (!errStr.toLowerCase().includes("cancel") && !errStr.toLowerCase().includes("aborted")) {
       showErrorModal("Model Inspection Blocked / Error", errStr);
     }
   } finally {
     setModelScanning(false);
+  }
+}
+
+document.getElementById("btn-load-model")?.addEventListener("click", () => {
+  const path = document.getElementById("model-path")?.value.trim() || "";
+  inspectModelPath(path);
+});
+
+document.getElementById("btn-reload-model")?.addEventListener("click", () => {
+  if (loadedModelPath) inspectModelPath(loadedModelPath);
+});
+
+document.getElementById("btn-settings-reload-model")?.addEventListener("click", () => {
+  if (loadedModelPath) {
+    switchTab("workspace");
+    inspectModelPath(loadedModelPath);
   }
 });
 
@@ -802,28 +1055,103 @@ document.getElementById("btn-ingest-data")?.addEventListener("click", async () =
   }
 });
 
-document.getElementById("btn-run-model-prompt")?.addEventListener("click", async () => {
-  const prompt = document.getElementById("model-prompt-input")?.value.trim() || "";
-  const outEl = document.getElementById("model-prompt-output");
+function appendChatMessage({ role, text, meta = "", diagnostic = "" }) {
+  const thread = document.getElementById("model-chat-thread");
+  if (!thread) return null;
+  thread.querySelector(".chat-empty")?.remove();
+
+  const row = document.createElement("div");
+  row.className = `chat-msg chat-msg-${role}`;
+
+  const bubble = document.createElement("div");
+  bubble.className = "chat-bubble";
+  bubble.textContent = text;
+  row.appendChild(bubble);
+
+  if (meta) {
+    const metaEl = document.createElement("div");
+    metaEl.className = "chat-meta";
+    metaEl.textContent = meta;
+    row.appendChild(metaEl);
+  }
+  if (diagnostic) {
+    const diagEl = document.createElement("div");
+    diagEl.className = "chat-diag";
+    diagEl.textContent = `⚠ ${diagnostic}`;
+    row.appendChild(diagEl);
+  }
+
+  thread.appendChild(row);
+  thread.scrollTop = thread.scrollHeight;
+  return row;
+}
+
+async function sendModelPrompt() {
+  const input = document.getElementById("model-prompt-input");
   const btn = document.getElementById("btn-run-model-prompt");
+  const prompt = input?.value.trim() || "";
   if (!prompt) {
     showErrorModal("Empty Prompt", "Enter a prompt to run against the loaded GGUF model.");
     return;
   }
-  btn.disabled = true;
-  outEl.textContent = "Running on active runtime...";
+
+  if (input) {
+    input.value = "";
+    input.disabled = true;
+  }
+  if (btn) btn.disabled = true;
+
+  appendChatMessage({ role: "user", text: prompt });
+  const pendingRow = appendChatMessage({
+    role: "assistant",
+    text: "Running on active runtime...",
+  });
+
   try {
-    const res = await invoke("run_model_prompt", { prompt, maxTokens: 128 });
-    outEl.textContent =
-      `[${res.backend_used} | ${res.threads_used} threads | ${res.elapsed_ms} ms]\n` +
-      `${res.output_text}`;
+    const res = await invoke("run_model_prompt", { prompt, maxTokens: null });
+    pendingRow?.remove();
+    const metaParts = [
+      res.backend_used,
+      `${res.threads_used} threads`,
+      `${res.elapsed_ms} ms`,
+    ];
+    appendChatMessage({
+      role: "assistant",
+      text: res.output_text,
+      meta: metaParts.join(" • "),
+      diagnostic: res.diagnostic || "",
+    });
     appendVerbose(`Model prompt executed (${res.backend_used}, ${res.elapsed_ms} ms).`);
   } catch (err) {
-    outEl.textContent = `Execution failed: ${err}`;
+    pendingRow?.remove();
+    appendChatMessage({ role: "error", text: `Execution failed: ${err}` });
     showErrorModal("Runtime Execution Error", err);
   } finally {
-    btn.disabled = false;
+    if (input) {
+      input.disabled = false;
+      input.focus();
+    }
+    if (btn) btn.disabled = false;
   }
+}
+
+document.getElementById("btn-run-model-prompt")?.addEventListener("click", sendModelPrompt);
+
+document.getElementById("model-prompt-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendModelPrompt();
+  }
+});
+
+document.getElementById("btn-clear-chat")?.addEventListener("click", () => {
+  const thread = document.getElementById("model-chat-thread");
+  if (!thread) return;
+  thread.replaceChildren();
+  const empty = document.createElement("div");
+  empty.className = "chat-empty";
+  empty.textContent = "Load a .gguf model and send a prompt below (Enter to send, Shift+Enter for newline).";
+  thread.appendChild(empty);
 });
 
 document.getElementById("btn-check-health")?.addEventListener("click", async () => {
@@ -909,7 +1237,6 @@ listen?.("runtime-updates-ready", (ev) => {
   }
 });
 
-
 if (document.getElementById("cap-details")) {
   invoke?.("get_system_capability", { modelGb: 4.5, training: false }).then((res) => {
     const c = res.capability;
@@ -923,3 +1250,285 @@ if (document.getElementById("cap-details")) {
     container.style.whiteSpace = "pre-line";
   });
 }
+async function openStorageLocation() {
+  try {
+    await invoke?.("open_app_data_folder");
+  } catch (err) {
+    showErrorModal("Open Location Error", err);
+  }
+}
+
+document.getElementById("btn-open-data-dir")?.addEventListener("click", openStorageLocation);
+document.getElementById("btn-hub-open-dir")?.addEventListener("click", openStorageLocation);
+
+function renderHubFiles(source, repoId, files) {
+  const panel = document.getElementById("hub-files-panel");
+  const title = document.getElementById("hub-files-title");
+  const list = document.getElementById("hub-files-list");
+  if (!panel || !list) return;
+
+  if (title) title.textContent = `Available Model Files — ${repoId} (${source})`;
+  list.replaceChildren();
+
+  if (!files || files.length === 0) {
+    const empty = document.createElement("div");
+    empty.style.fontSize = "0.84rem";
+    empty.style.color = "var(--text-muted)";
+    empty.textContent = "No matching .gguf, .safetensors, or .onnx files found in this repo.";
+    list.appendChild(empty);
+    panel.hidden = false;
+    return;
+  }
+
+  for (const f of files) {
+    const card = document.createElement("div");
+    card.className = "feedback-card";
+
+    const meta = document.createElement("div");
+    meta.className = "feedback-meta";
+
+    const nameEl = document.createElement("span");
+    const sizeText = f.size_bytes > 0 ? formatBytes(f.size_bytes) : "Size unknown";
+    nameEl.textContent = `${f.filename} (${sizeText})`;
+
+    const dlBtn = document.createElement("button");
+    dlBtn.className = "good-btn";
+    dlBtn.textContent = "Download";
+    dlBtn.addEventListener("click", async () => {
+      const dlBox = document.getElementById("hub-dl-box");
+      const dlLabel = document.getElementById("hub-dl-label");
+      const dlBar = document.getElementById("hub-dl-bar");
+      const hubStatus = document.getElementById("hub-status");
+      dlBtn.disabled = true;
+      if (dlBox) dlBox.hidden = false;
+      if (dlBar) dlBar.style.width = "0%";
+      if (dlLabel) dlLabel.textContent = `Starting download of ${f.filename}...`;
+      if (hubStatus) {
+        hubStatus.style.color = "var(--accent)";
+        hubStatus.textContent = `Downloading ${f.filename} from ${f.source}...`;
+      }
+      try {
+        const savedPath = await invoke("download_hub_model", {
+          downloadUrl: f.download_url,
+          repoId: f.repo_id,
+          filename: f.filename,
+        });
+        if (hubStatus) {
+          hubStatus.style.color = "var(--good)";
+          hubStatus.textContent = `Downloaded to ${savedPath}`;
+        }
+        appendVerbose(`Downloaded model: ${savedPath}`);
+        await refreshLocalModels();
+      } catch (err) {
+        const errStr = String(err);
+        if (hubStatus) {
+          hubStatus.style.color = "var(--bad)";
+          hubStatus.textContent = `Download stopped: ${errStr}`;
+        }
+        if (!errStr.toLowerCase().includes("cancel")) {
+          showErrorModal("Model Download Failed", errStr);
+        }
+      } finally {
+        dlBtn.disabled = false;
+        if (dlBox) dlBox.hidden = true;
+      }
+    });
+
+    meta.appendChild(nameEl);
+    meta.appendChild(dlBtn);
+
+    const fitEl = document.createElement("div");
+    fitEl.className = "feedback-preview";
+    fitEl.style.color = "var(--text-muted)";
+    fitEl.textContent = `Hardware Fit: ${f.fit_label}`;
+
+    card.appendChild(meta);
+    card.appendChild(fitEl);
+    list.appendChild(card);
+  }
+
+  panel.hidden = false;
+}
+
+async function runHubSearch() {
+  const source = document.getElementById("hub-source")?.value || "all";
+  const formatFilter = document.getElementById("hub-format")?.value || "gguf";
+  const query = document.getElementById("hub-query")?.value.trim() || "";
+  const statusEl = document.getElementById("hub-status");
+  const resultsEl = document.getElementById("hub-results-list");
+  const btn = document.getElementById("btn-hub-search");
+  if (!resultsEl || !invoke) return;
+
+  if (btn) btn.disabled = true;
+  if (statusEl) {
+    statusEl.style.color = "var(--accent)";
+    statusEl.textContent = `Searching ${source} for "${query || "popular models"}" (${formatFilter})...`;
+  }
+
+  try {
+    const items = await invoke("search_hub_models", { source, query, formatFilter });
+    resultsEl.replaceChildren();
+    if (!items || items.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.fontSize = "0.84rem";
+      empty.style.color = "var(--text-muted)";
+      empty.textContent = "No matching public models found.";
+      resultsEl.appendChild(empty);
+      if (statusEl) statusEl.textContent = "0 models matched.";
+      return;
+    }
+
+    for (const item of items) {
+      const card = document.createElement("div");
+      card.className = "feedback-card";
+
+      const meta = document.createElement("div");
+      meta.className = "feedback-meta";
+
+      const title = document.createElement("span");
+      const stats = [
+        item.source.toUpperCase(),
+        item.id,
+        item.downloads ? `↓ ${item.downloads.toLocaleString()}` : null,
+        item.likes ? `★ ${item.likes.toLocaleString()}` : null,
+      ].filter(Boolean).join(" • ");
+      title.textContent = stats;
+
+      const viewBtn = document.createElement("button");
+      viewBtn.className = "primary-btn";
+      viewBtn.style.width = "auto";
+      viewBtn.style.margin = "0";
+      viewBtn.style.padding = "6px 12px";
+      viewBtn.textContent = "View Files";
+      viewBtn.addEventListener("click", async () => {
+        if (item.preloaded_files?.length) {
+          renderHubFiles(item.source, item.id, item.preloaded_files);
+          return;
+        }
+        viewBtn.disabled = true;
+        viewBtn.textContent = "Loading...";
+        try {
+          const files = await invoke("get_hub_model_files", {
+            source: item.source,
+            repoId: item.id,
+            formatFilter,
+          });
+          renderHubFiles(item.source, item.id, files);
+        } catch (err) {
+          showErrorModal("Model Files Error", err);
+        } finally {
+          viewBtn.disabled = false;
+          viewBtn.textContent = "View Files";
+        }
+      });
+
+      meta.appendChild(title);
+      meta.appendChild(viewBtn);
+
+      const summary = document.createElement("div");
+      summary.className = "feedback-preview";
+      const tagStr = item.tags?.length ? ` [${item.tags.join(", ")}]` : "";
+      summary.textContent = `${item.summary || "Open model"}${tagStr}`;
+
+      card.appendChild(meta);
+      card.appendChild(summary);
+      resultsEl.appendChild(card);
+    }
+
+    if (statusEl) statusEl.textContent = `Found ${items.length} model(s). Select "View Files" to inspect sizes & download.`;
+  } catch (err) {
+    if (statusEl) {
+      statusEl.style.color = "var(--bad)";
+      statusEl.textContent = `Search failed: ${err}`;
+    }
+    showErrorModal("Model Hub Search Error", err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function refreshLocalModels() {
+  const dirEl = document.getElementById("hub-models-dir");
+  const listEl = document.getElementById("local-models-list");
+  if (!listEl || !invoke) return;
+
+  try {
+    const data = await invoke("list_downloaded_models");
+    if (dirEl) dirEl.textContent = `Location: ${data.models_dir}`;
+    listEl.replaceChildren();
+
+    const models = data.models || [];
+    if (models.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.fontSize = "0.84rem";
+      empty.style.color = "var(--text-muted)";
+      empty.textContent = "No downloaded models in storage yet.";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const m of models) {
+      const card = document.createElement("div");
+      card.className = "feedback-card";
+
+      const meta = document.createElement("div");
+      meta.className = "feedback-meta";
+
+      const label = document.createElement("span");
+      label.textContent = `${m.folder} / ${m.filename} (${m.format.toUpperCase()} • ${formatBytes(m.size_bytes)})`;
+
+      const loadBtn = document.createElement("button");
+      loadBtn.className = "good-btn";
+      loadBtn.textContent = "Load in Workspace";
+      loadBtn.addEventListener("click", () => {
+        const modelInput = document.getElementById("model-path");
+        if (modelInput) modelInput.value = m.path;
+        switchTab("workspace");
+        inspectModelPath(m.path);
+      });
+
+      meta.appendChild(label);
+      meta.appendChild(loadBtn);
+
+      const pathEl = document.createElement("div");
+      pathEl.className = "feedback-preview";
+      pathEl.style.color = "var(--text-muted)";
+      pathEl.textContent = m.path;
+
+      card.appendChild(meta);
+      card.appendChild(pathEl);
+      listEl.appendChild(card);
+    }
+  } catch (err) {
+    showErrorModal("Local Models Error", err);
+  }
+}
+
+document.getElementById("btn-hub-search")?.addEventListener("click", runHubSearch);
+document.getElementById("hub-query")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    runHubSearch();
+  }
+});
+document.getElementById("btn-hub-close-files")?.addEventListener("click", () => {
+  const panel = document.getElementById("hub-files-panel");
+  if (panel) panel.hidden = true;
+});
+document.getElementById("btn-hub-cancel-dl")?.addEventListener("click", async () => {
+  await invoke?.("cancel_hub_download");
+});
+document.getElementById("btn-refresh-local-models")?.addEventListener("click", refreshLocalModels);
+
+listen?.("hub-download-progress", (ev) => {
+  const p = ev.payload;
+  const dlBox = document.getElementById("hub-dl-box");
+  const dlLabel = document.getElementById("hub-dl-label");
+  const dlBar = document.getElementById("hub-dl-bar");
+  if (dlBox) dlBox.hidden = false;
+  if (dlBar) dlBar.style.width = `${Math.max(0, Math.min(100, p.progress_pct || 0)).toFixed(1)}%`;
+  if (dlLabel) {
+    const total = p.total_bytes > 0 ? formatBytes(p.total_bytes) : "unknown size";
+    dlLabel.textContent = `${p.filename}: ${formatBytes(p.downloaded_bytes)} / ${total} (${(p.progress_pct || 0).toFixed(1)}%)`;
+  }
+});

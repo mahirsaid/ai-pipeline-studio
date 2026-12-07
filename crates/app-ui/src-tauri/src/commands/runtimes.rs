@@ -1,14 +1,12 @@
-
 use crate::state::AppState;
 use core_types::{ActiveRuntimeStatus, ComputeDeviceMode, GpuBackendPreference, ModelFormat};
 use model_engine::hardware::{global_monitor, has_usable_gpu, profile_system};
 use model_engine::runtime_mgr::{
-    find_llama_executable, run_gguf_with_runtime, RecommendedAsset, RuntimeInferenceOutput,
-    RuntimeManager, RuntimeReleaseAsset, RuntimeReleaseInfo,
+    find_llama_executable, probe_llama_devices, run_gguf_with_runtime, RecommendedAsset,
+    RuntimeInferenceOutput, RuntimeManager, RuntimeReleaseAsset, RuntimeReleaseInfo,
 };
 use std::path::PathBuf;
 use tauri::State;
-
 fn is_llamacpp_entry(id: &str, path: &str) -> bool {
     let id_lower = id.to_lowercase();
     if id_lower.contains("onnxruntime") || id_lower.contains("cudart-companion") {
@@ -27,7 +25,9 @@ fn is_gpu_runtime(id: &str, path: &str) -> bool {
 }
 
 /// Automatically unpacks any previously downloaded `.zip` entries in runtime_registry.
-fn ensure_unpacked_runtimes(state: &AppState) -> Result<Vec<(String, String, String, String)>, String> {
+fn ensure_unpacked_runtimes(
+    state: &AppState,
+) -> Result<Vec<(String, String, String, String)>, String> {
     let installed = state
         .storage
         .get_installed_runtimes()
@@ -84,7 +84,14 @@ fn select_runtime_for_mode(
     mode: ComputeDeviceMode,
     pref: GpuBackendPreference,
     gpu_available: bool,
-) -> (Option<String>, Option<String>, Option<String>, bool, String, String) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    String,
+    String,
+) {
     let mut cpu_entry: Option<(String, String)> = None;
     let mut gpu_entries: Vec<(String, String, String)> = Vec::new();
 
@@ -201,13 +208,32 @@ pub async fn get_active_runtime_status(
     let settings = global_monitor().get_settings();
     let gpu_available = has_usable_gpu();
     let installed = ensure_unpacked_runtimes(&state)?;
-    let (cpu_ver, gpu_ver, active_install_path, _use_gpu, active_backend, note) =
+    let (cpu_ver, gpu_ver, active_install_path, use_gpu, active_backend, note) =
         select_runtime_for_mode(
             &installed,
             settings.compute_device,
             settings.gpu_backend,
             gpu_available,
         );
+
+    let (detected_devices, runtime_diagnostic) = if use_gpu {
+        if let Some(ref path_str) = active_install_path {
+            let probe_path = PathBuf::from(path_str);
+            let report = tokio::task::spawn_blocking(move || probe_llama_devices(&probe_path))
+                .await
+                .map_err(|e| format!("Device probe task error: {e}"))?;
+            let devs = report
+                .devices
+                .into_iter()
+                .map(|d| format!("{}: {}", d.id, d.description))
+                .collect();
+            (devs, report.diagnostic)
+        } else {
+            (Vec::new(), None)
+        }
+    } else {
+        (Vec::new(), None)
+    };
 
     Ok(ActiveRuntimeStatus {
         selected_mode: settings.compute_device,
@@ -217,9 +243,10 @@ pub async fn get_active_runtime_status(
         gpu_runtime_version: gpu_ver,
         active_install_path,
         note,
+        detected_devices,
+        runtime_diagnostic,
     })
 }
-
 #[tauri::command]
 pub async fn unpack_saved_runtimes(state: State<'_, AppState>) -> Result<usize, String> {
     let list = ensure_unpacked_runtimes(&state)?;

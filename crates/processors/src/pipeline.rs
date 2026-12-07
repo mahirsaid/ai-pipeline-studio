@@ -1,7 +1,6 @@
-
 use crate::categories::CategoriesProcessor;
 use crate::feedback::FeedbackProcessor;
-use crate::indexed::{IndexSource, IndexedProcessor};
+use crate::indexed::{estimate_source_workload, IndexSource, IndexedProcessor};
 use crate::readiness::ReadinessProcessor;
 use crate::sort::SortProcessor;
 use crate::stats::{PipelineStatsSnapshot, StatsAccumulator};
@@ -82,8 +81,20 @@ impl ProcessingPipeline {
         let run_id = store.start_pipeline_run(source_kind, source_path)?;
         emit_status(
             &status_tx,
-            format!("Siphoning data from '{source_path}' into temp disk staging..."),
+            format!("Estimating workload & siphoning data from '{source_path}'..."),
         );
+
+        let src_est = source.clone();
+        let (est_records, est_bytes) =
+            tokio::task::spawn_blocking(move || estimate_source_workload(&src_est))
+                .await
+                .unwrap_or((0, 0));
+
+        let mut stats = StatsAccumulator::default();
+        stats.set_estimated_totals(est_records, est_bytes);
+        if let Some(tx) = &progress_tx {
+            let _ = tx.try_send(stats.snapshot());
+        }
 
         let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<DataRecord>>(2);
 
@@ -93,19 +104,13 @@ impl ProcessingPipeline {
         let cancel_prod = control.cancel.clone();
 
         let siphon_task = tokio::task::spawn_blocking(move || {
-            indexed.siphon_batches_sync(
-                &src_owned,
-                &store_owned,
-                &cancel_prod,
-                |batch| {
-                    batch_tx
-                        .blocking_send(batch)
-                        .map_err(|_| AppError::Cancelled("Pipeline stopped".into()))
-                },
-            )
+            indexed.siphon_batches_sync(&src_owned, &store_owned, &cancel_prod, |batch| {
+                batch_tx
+                    .blocking_send(batch)
+                    .map_err(|_| AppError::Cancelled("Pipeline stopped".into()))
+            })
         });
 
-        let mut stats = StatsAccumulator::default();
         let mut processed_total = 0usize;
         let mut batch_num = 0usize;
 
@@ -138,8 +143,8 @@ impl ProcessingPipeline {
             emit_status(
                 &status_tx,
                 format!(
-                    "Batch #{batch_num} committed — {processed_total} total ({} usable, {} dirty).",
-                    snap.usable_count, snap.dirty_wasted_count
+                    "Batch #{batch_num} committed — {processed_total} processed, {} remaining ({} usable, {} dirty).",
+                    snap.remaining_records, snap.usable_count, snap.dirty_wasted_count
                 ),
             );
 
@@ -185,8 +190,20 @@ impl ProcessingPipeline {
         status_tx: Option<mpsc::Sender<String>>,
     ) -> Result<PipelineStatsSnapshot> {
         store.mark_run_status(run_id, "running", already_processed)?;
+        let remaining_staged = store
+            .get_resumable_run()
+            .ok()
+            .flatten()
+            .map(|r| r.remaining_staged)
+            .unwrap_or(0);
+
         let mut stats = StatsAccumulator::default();
         stats.seed_processed_count(already_processed);
+        stats.set_estimated_totals(already_processed + remaining_staged, 0);
+        if let Some(tx) = &progress_tx {
+            let _ = tx.try_send(stats.snapshot());
+        }
+
         let mut processed_total = already_processed;
         let mut batch_num = 0usize;
 
@@ -220,8 +237,8 @@ impl ProcessingPipeline {
             emit_status(
                 &status_tx,
                 format!(
-                    "Resume batch #{batch_num} committed — {processed_total} total ({} usable, {} dirty).",
-                    snap.usable_count, snap.dirty_wasted_count
+                    "Resume batch #{batch_num} committed — {processed_total} processed, {} remaining ({} usable, {} dirty).",
+                    snap.remaining_records, snap.usable_count, snap.dirty_wasted_count
                 ),
             );
 

@@ -1,4 +1,3 @@
-
 use crate::state::AppState;
 use core_types::{ModelInferenceSettings, UserResourceSettings};
 use model_engine::hardware::global_monitor;

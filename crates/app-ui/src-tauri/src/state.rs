@@ -14,4 +14,5 @@ pub(crate) struct AppState {
     pub(crate) boot_updates: Arc<Mutex<Vec<RuntimeReleaseInfo>>>,
     pub(crate) cancel_pipeline: Arc<AtomicBool>,
     pub(crate) cancel_model_scan: Arc<AtomicBool>,
+    pub(crate) cancel_hub_download: Arc<AtomicBool>,
 }

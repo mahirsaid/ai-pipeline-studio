@@ -1,9 +1,7 @@
-
 pub mod feedback_store;
 
 use core_types::{
-    AppError, DataRecord, ModelEvaluation, PipelineStage, ResumableRunInfo, Result,
-    UsabilityReport,
+    AppError, DataRecord, ModelEvaluation, PipelineStage, Result, ResumableRunInfo, UsabilityReport,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
@@ -119,7 +117,12 @@ impl AppStorage {
         Ok(run_id)
     }
 
-    pub fn mark_run_status(&self, run_id: &str, status: &str, records_processed: usize) -> Result<()> {
+    pub fn mark_run_status(
+        &self,
+        run_id: &str,
+        status: &str,
+        records_processed: usize,
+    ) -> Result<()> {
         let conn = self
             .conn
             .lock()

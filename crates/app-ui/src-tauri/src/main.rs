@@ -1,4 +1,3 @@
-
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
@@ -10,7 +9,7 @@ use core_types::{
 use model_engine::hardware::{global_monitor, match_model_fit, profile_system, SystemCapability};
 use model_engine::loader::{deep_inspect_model_controlled, DeepModelReport};
 use model_engine::runtime_mgr::RuntimeManager;
-use processors::indexed::IndexSource;
+use processors::indexed::{estimate_source_workload, IndexSource};
 use processors::pipeline::{PipelineControl, ProcessingPipeline};
 use processors::stats::PipelineStatsSnapshot;
 use state::AppState;
@@ -141,6 +140,61 @@ fn is_blocked_binary(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+fn build_index_source(path: &PathBuf) -> Result<IndexSource, String> {
+    if !path.exists() {
+        return Err(format!("Path does not exist: {}", path.display()));
+    }
+    if path.is_dir() {
+        return Ok(IndexSource::Directory(path.clone()));
+    }
+    if is_blocked_binary(path) {
+        return Err("Blocked binary/media file — not usable plain-English data.".into());
+    }
+    Ok(
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+            .as_deref()
+        {
+            Some("db" | "sqlite" | "sqlite3") => IndexSource::HisterSqlite {
+                db_path: path.clone(),
+                table_name: "pages".into(),
+                url_column: "url".into(),
+                content_column: "content".into(),
+            },
+            Some("json") => IndexSource::JsonFile(path.clone()),
+            Some("jsonl") => IndexSource::JsonlFile(path.clone()),
+            Some("csv") => IndexSource::CsvFile {
+                path: path.clone(),
+                delimiter: b',',
+            },
+            Some("tsv") => IndexSource::CsvFile {
+                path: path.clone(),
+                delimiter: b'\t',
+            },
+            Some("xlsx" | "xls" | "xlsm" | "xlsb" | "ods") => IndexSource::ExcelFile(path.clone()),
+            _ => IndexSource::TextFile(path.clone()),
+        },
+    )
+}
+
+#[tauri::command]
+async fn preview_data_source(source_path: String) -> Result<serde_json::Value, String> {
+    let path = PathBuf::from(&source_path);
+    let source = build_index_source(&path)?;
+    let (estimated_records, total_bytes) =
+        tokio::task::spawn_blocking(move || estimate_source_workload(&source))
+            .await
+            .map_err(|e| format!("Preview estimate failed: {e}"))?;
+
+    Ok(serde_json::json!({
+        "source_path": source_path,
+        "estimated_records": estimated_records,
+        "total_bytes": total_bytes
+    }))
+}
+
 #[tauri::command]
 async fn pick_data_file(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
     let picked = rfd::AsyncFileDialog::new()
@@ -218,13 +272,28 @@ async fn open_capability_popout(app: tauri::AppHandle) -> Result<(), String> {
     .inner_size(390.0, 560.0)
     .transparent(true)
     .resizable(true)
+    .always_on_top(true)
+    .focused(true)
     .build()
     .map_err(|e| e.to_string())?;
 
     apply_windows_glass(&popout);
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.set_enabled(false);
+        let app_handle = app.clone();
+        popout.on_window_event(move |event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                if let Some(main) = app_handle.get_webview_window("main") {
+                    let _ = main.set_enabled(true);
+                    let _ = main.set_focus();
+                }
+            }
+        });
+    }
+
     Ok(())
 }
-
 #[tauri::command]
 async fn run_data_pipeline(
     app: tauri::AppHandle,
@@ -233,36 +302,7 @@ async fn run_data_pipeline(
     source_path: String,
 ) -> Result<PipelineStatsSnapshot, String> {
     let path = PathBuf::from(&source_path);
-    if !path.exists() {
-        return Err(format!("Path does not exist: {}", path.display()));
-    }
-
-    let source = if path.is_dir() {
-        IndexSource::Directory(path)
-    } else {
-        if is_blocked_binary(&path) {
-            return Err("Blocked binary/media file — not usable plain-English data.".into());
-        }
-        match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_lowercase())
-            .as_deref()
-        {
-            Some("db" | "sqlite" | "sqlite3") => IndexSource::HisterSqlite {
-                db_path: path,
-                table_name: "pages".into(),
-                url_column: "url".into(),
-                content_column: "content".into(),
-            },
-            Some("json") => IndexSource::JsonFile(path),
-            Some("jsonl") => IndexSource::JsonlFile(path),
-            Some("csv") => IndexSource::CsvFile { path, delimiter: b',' },
-            Some("tsv") => IndexSource::CsvFile { path, delimiter: b'\t' },
-            Some("xlsx" | "xls" | "xlsm" | "xlsb" | "ods") => IndexSource::ExcelFile(path),
-            _ => IndexSource::TextFile(path),
-        }
-    };
+    let source = build_index_source(&path)?;
     let _ = app.emit(
         "pipeline-status",
         "Starting upload — siphoning, sorting, cleaning, and scoring usability...",
@@ -377,6 +417,7 @@ fn main() {
                 boot_updates: Arc::new(Mutex::new(Vec::new())),
                 cancel_pipeline: Arc::new(AtomicBool::new(false)),
                 cancel_model_scan: Arc::new(AtomicBool::new(false)),
+                cancel_hub_download: Arc::new(AtomicBool::new(false)),
             };
             app.manage(state);
 
@@ -398,6 +439,7 @@ fn main() {
             get_system_capability,
             get_live_resources,
             open_capability_popout,
+            preview_data_source,
             run_data_pipeline,
             cancel_pipeline,
             get_resumable_run,
@@ -421,6 +463,12 @@ fn main() {
             commands::runtimes::get_active_runtime_status,
             commands::runtimes::unpack_saved_runtimes,
             commands::runtimes::run_model_prompt,
+            commands::hub::search_hub_models,
+            commands::hub::get_hub_model_files,
+            commands::hub::download_hub_model,
+            commands::hub::cancel_hub_download,
+            commands::hub::list_downloaded_models,
+            commands::hub::open_app_data_folder,
             commands::settings::get_resource_settings,
             commands::settings::save_resource_settings,
             commands::settings::get_inference_settings,

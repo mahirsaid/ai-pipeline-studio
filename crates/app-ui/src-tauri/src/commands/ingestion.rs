@@ -10,9 +10,7 @@ fn parse_strategy(strategy: &str) -> Result<IngestionStrategy, String> {
         "lora" | "lora_fine_tune" | "lorafinetunedataset" => {
             Ok(IngestionStrategy::LoraFineTuneDataset)
         }
-        "rag" | "rag_context" | "ragcontextinjection" => {
-            Ok(IngestionStrategy::RagContextInjection)
-        }
+        "rag" | "rag_context" | "ragcontextinjection" => Ok(IngestionStrategy::RagContextInjection),
         other => Err(format!(
             "Unsupported ingestion strategy '{other}'. Use 'lora' or 'rag'."
         )),

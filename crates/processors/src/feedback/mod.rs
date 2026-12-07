@@ -1,4 +1,3 @@
-
 use crate::DataProcessor;
 use async_trait::async_trait;
 use core_types::{DataRecord, PipelineStage, Result};
