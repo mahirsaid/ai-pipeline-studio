@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use sysinfo::System;
-
+use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuInfo {
     pub name: String,
@@ -63,8 +63,13 @@ fn sanitize_cache_type(raw: &str) -> String {
     }
 }
 
+struct MonitorInner {
+    sys: System,
+    last_sample: Option<(Instant, ResourceSnapshot)>,
+}
+
 pub struct ResourceMonitor {
-    sys: Mutex<System>,
+    inner: Mutex<MonitorInner>,
     settings: Mutex<UserResourceSettings>,
     inference: Mutex<ModelInferenceSettings>,
 }
@@ -79,11 +84,14 @@ impl ResourceMonitor {
     pub fn new() -> Self {
         let mut sys = System::new_all();
         sys.refresh_cpu_usage();
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(120));
         sys.refresh_cpu_usage();
         sys.refresh_memory();
         Self {
-            sys: Mutex::new(sys),
+            inner: Mutex::new(MonitorInner {
+                sys,
+                last_sample: None,
+            }),
             settings: Mutex::new(UserResourceSettings::default()),
             inference: Mutex::new(ModelInferenceSettings::default()),
         }
@@ -103,11 +111,15 @@ impl ResourceMonitor {
         next.max_cpu_threads = next.max_cpu_threads.map(|n| n.clamp(1, logical));
         next.min_free_ram_mb = next.min_free_ram_mb.clamp(512, 32768);
 
-        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = next.clone();
+        {
+            let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = next.clone();
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.last_sample = None;
+        }
         next
     }
-
     pub fn get_inference_settings(&self) -> ModelInferenceSettings {
         self.inference
             .lock()
@@ -140,32 +152,38 @@ impl ResourceMonitor {
         next
     }
 
-    pub fn sample(&self) -> ResourceSnapshot {
+   pub fn sample(&self) -> ResourceSnapshot {
         let cfg = self.get_settings();
-        let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-        sys.refresh_memory();
-        sys.refresh_cpu_usage();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, ref cached)) = inner.last_sample {
+            if ts.elapsed() < Duration::from_millis(200) {
+                return cached.clone();
+            }
+        }
 
-        let logical_cores = sys.cpus().len().max(1);
-        let physical_cores = sys.physical_core_count().unwrap_or(logical_cores).max(1);
-        let total_ram_mb = sys.total_memory() / (1024 * 1024);
-        let available_ram_mb = sys.available_memory() / (1024 * 1024);
+        inner.sys.refresh_memory();
+        inner.sys.refresh_cpu_usage();
+
+        let logical_cores = inner.sys.cpus().len().max(1);
+        let physical_cores = inner.sys.physical_core_count().unwrap_or(logical_cores).max(1);
+        let total_ram_mb = inner.sys.total_memory() / (1024 * 1024);
+        let available_ram_mb = inner.sys.available_memory() / (1024 * 1024);
         let used_ram_mb = total_ram_mb.saturating_sub(available_ram_mb);
         let ram_usage_pct = if total_ram_mb > 0 {
             (used_ram_mb as f32 / total_ram_mb as f32) * 100.0
         } else {
             0.0
         };
-        let cpu_usage_pct = sys.global_cpu_usage();
+        let cpu_usage_pct = inner.sys.global_cpu_usage();
 
         let reserve_mb = if cfg.ram_guard_enabled {
             cfg.min_free_ram_mb.min(total_ram_mb / 2)
         } else {
-            512
+            384
         };
         let memory_pressure =
-            cfg.ram_guard_enabled && (available_ram_mb < reserve_mb || ram_usage_pct >= 94.0);
-        let cpu_pressure = cpu_usage_pct >= 88.0;
+            cfg.ram_guard_enabled && (available_ram_mb < reserve_mb || ram_usage_pct >= 96.0);
+        let cpu_pressure = cpu_usage_pct >= 92.0;
 
         let half_threads = (logical_cores / 2).max(1);
         let burst_max = if cfg.allow_burst {
@@ -177,7 +195,7 @@ impl ResourceMonitor {
         };
 
         let safe_worker_threads = if let Some(explicit) = cfg.max_cpu_threads {
-            if memory_pressure && !cfg.allow_full_cpu_override {
+            if cfg.ram_guard_enabled && !cfg.allow_full_cpu_override && available_ram_mb < 384 {
                 1
             } else {
                 explicit.clamp(1, logical_cores)
@@ -196,26 +214,24 @@ impl ResourceMonitor {
             ComputeDeviceMode::Gpu => "GPU",
         };
 
-        let advisory = if memory_pressure && !cfg.allow_full_cpu_override {
-            format!("[{mode_tag}] RAM tight ({available_ram_mb} MB free) — throttled to 1 thread")
-        } else if let Some(explicit) = cfg.max_cpu_threads {
+        let advisory = if let Some(explicit) = cfg.max_cpu_threads {
             let lock_tag = if cfg.allow_full_cpu_override {
-                "Locked (Override)"
+                "Locked"
             } else {
-                "Manual"
+                "Chosen"
             };
             format!("[{mode_tag}] {lock_tag}: {explicit}/{logical_cores} threads")
+        } else if memory_pressure && !cfg.allow_full_cpu_override {
+            format!("[{mode_tag}] RAM tight ({available_ram_mb} MB free) — throttled to 1 thread")
         } else if cpu_pressure {
             format!("[{mode_tag}] CPU busy ({cpu_usage_pct:.0}%) — throttled to {safe_worker_threads}/{logical_cores} threads")
         } else if cfg.allow_burst && cpu_usage_pct < 60.0 {
-            format!(
-                "[{mode_tag}] {safe_worker_threads}/{logical_cores} base (up to {burst_max} burst)"
-            )
+            format!("[{mode_tag}] {safe_worker_threads}/{logical_cores} base (up to {burst_max} burst)")
         } else {
             format!("[{mode_tag}] {safe_worker_threads}/{logical_cores} threads (50% cap)")
         };
 
-        ResourceSnapshot {
+        let snap = ResourceSnapshot {
             cpu_usage_pct,
             logical_cores,
             physical_cores,
@@ -227,17 +243,16 @@ impl ResourceMonitor {
             memory_pressure,
             cpu_pressure,
             advisory,
-        }
+        };
+        inner.last_sample = Some((Instant::now(), snap.clone()));
+        snap
     }
 
-    pub fn adaptive_worker_threads(&self, allow_burst: bool) -> usize {
+   pub fn adaptive_worker_threads(&self, allow_burst: bool) -> usize {
         let cfg = self.get_settings();
         let snap = self.sample();
-        if let Some(explicit) = cfg.max_cpu_threads {
-            if snap.memory_pressure && !cfg.allow_full_cpu_override {
-                return 1;
-            }
-            return explicit.clamp(1, snap.logical_cores);
+        if cfg.max_cpu_threads.is_some() {
+            return snap.safe_worker_threads;
         }
         if snap.memory_pressure && !cfg.allow_full_cpu_override {
             return 1;
@@ -249,7 +264,6 @@ impl ResourceMonitor {
             .max(snap.safe_worker_threads)
             .min(snap.logical_cores)
     }
-
     pub fn wait_for_headroom(
         &self,
         cancel: &AtomicBool,
@@ -289,6 +303,7 @@ impl ResourceMonitor {
         Ok(snap)
     }
 }
+
 
 pub fn profile_system() -> SystemCapability {
     let sys = System::new_all();

@@ -203,7 +203,7 @@ pub struct IndexedProcessor {
 
 impl Default for IndexedProcessor {
     fn default() -> Self {
-        Self { batch_size: 250 }
+        Self { batch_size: 750 }
     }
 }
 

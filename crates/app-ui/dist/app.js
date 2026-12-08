@@ -18,6 +18,13 @@ let latestTotalEstimated = 0;
 let latestRemainingBytes = 0;
 let latestProgressPct = 0;
 let latestCpuPct = 0;
+let latestDupesDiscarded = 0;
+let latestPhaseIndex = 0;
+let latestPhaseName = "";
+let latestExtensions = {};
+let resumableSourcePath = "";
+let lastCompletedRun = null;
+let selectedDataCard = null;
 let maxLogicalCores = 24;
 
 function formatBytes(bytes) {
@@ -36,6 +43,8 @@ function syncTopProgressVisibility() {
   if (gv) gv.hidden = !(hasChosenOrRunningSource && graphMode);
   if (nv) nv.hidden = !(hasChosenOrRunningSource && !graphMode);
   if (clearBtn) clearBtn.hidden = !(hasChosenOrRunningSource && !isPipelineRunning);
+  const ps = document.getElementById("phase-stepper");
+if (ps) ps.hidden = !hasChosenOrRunningSource;
   if (hasChosenOrRunningSource && graphMode) {
     drawMiniSparkline();
   }
@@ -53,16 +62,20 @@ function setReloadBannerVisible(visible) {
 
 function switchTab(tab) {
   const wsView = document.getElementById("view-workspace");
+  const graphView = document.getElementById("view-graph");
   const hubView = document.getElementById("view-hub");
   const stView = document.getElementById("view-settings");
   const wsBtn = document.getElementById("tab-workspace");
+  const graphBtn = document.getElementById("tab-graph");
   const hubBtn = document.getElementById("tab-hub");
   const stBtn = document.getElementById("tab-settings");
 
   if (wsView) wsView.hidden = tab !== "workspace";
+  if (graphView) graphView.hidden = tab !== "graph";
   if (hubView) hubView.hidden = tab !== "hub";
   if (stView) stView.hidden = tab !== "settings";
   wsBtn?.classList.toggle("active-tab", tab === "workspace");
+  graphBtn?.classList.toggle("active-tab", tab === "graph");
   hubBtn?.classList.toggle("active-tab", tab === "hub");
   stBtn?.classList.toggle("active-tab", tab === "settings");
 
@@ -71,12 +84,15 @@ function switchTab(tab) {
     refreshActiveRuntimeStatus();
   } else if (tab === "hub") {
     refreshLocalModels();
+  } else if (tab === "graph") {
+    requestAnimationFrame(() => window.UniversalDataGraph?.resize());
   } else {
     syncTopProgressVisibility();
   }
 }
 
 document.getElementById("tab-workspace")?.addEventListener("click", () => switchTab("workspace"));
+document.getElementById("tab-graph")?.addEventListener("click", () => switchTab("graph"));
 document.getElementById("tab-hub")?.addEventListener("click", () => switchTab("hub"));
 document.getElementById("tab-settings")?.addEventListener("click", () => switchTab("settings"));
 function applySidebarState(collapsed) {
@@ -112,24 +128,39 @@ function pushChartSample(cpuPct) {
   }
 }
 
+function renderPhaseStepper() {
+  const pills = document.querySelectorAll("#phase-stepper .phase-pill");
+  const isDoneAll = latestPhaseName === "Complete";
+  pills.forEach((pill) => {
+    const idx = Number(pill.dataset.phase || 0);
+    pill.classList.toggle("is-done", isDoneAll || (latestPhaseIndex > 0 && idx < latestPhaseIndex));
+    pill.classList.toggle("is-active", !isDoneAll && idx === latestPhaseIndex);
+  });
+}
+
 function renderProgressReadout() {
   const readout = document.getElementById("chart-readout");
   const numView = document.getElementById("numeric-view");
   const bytesPart = latestRemainingBytes > 0 ? ` (${formatBytes(latestRemainingBytes)} left)` : "";
+  const phasePart = latestPhaseName ? `[${latestPhaseName}] ` : "";
+  const extEntries = Object.entries(latestExtensions || {});
+  const extPart = extEntries.length
+    ? ` | Types: ${extEntries.slice(0, 4).map(([k, v]) => `.${k}:${v}`).join(" ")}`
+    : "";
   const remText = isPipelineRunning
-    ? `Remaining: ${latestRemaining} / ${latestTotalEstimated}${bytesPart} — ${latestProgressPct.toFixed(1)}%`
-    : `Queued to process: ${latestRemaining} item(s)${bytesPart}`;
+    ? `${phasePart}Remaining: ${latestRemaining} / ${latestTotalEstimated}${bytesPart} — ${latestProgressPct.toFixed(1)}%`
+    : `${phasePart}Queued: ${latestRemaining} item(s)${bytesPart}`;
 
   if (readout) {
     readout.textContent =
-      `${remText} | Usable: ${latestUsablePct.toFixed(1)}% | CPU: ${latestCpuPct.toFixed(0)}%`;
+      `${remText} | Usable: ${latestUsablePct.toFixed(1)}% | Dupes discarded: ${latestDupesDiscarded}${extPart} | CPU: ${latestCpuPct.toFixed(0)}%`;
   }
   if (numView) {
     numView.textContent =
-      `${remText} | Processed: ${latestProcessed} | Usable: ${latestUsablePct.toFixed(1)}%`;
+      `${remText} | Processed: ${latestProcessed} | Dupes discarded: ${latestDupesDiscarded} | Usable: ${latestUsablePct.toFixed(1)}%${extPart}`;
   }
+  renderPhaseStepper();
 }
-
 function drawMiniSparkline() {
   renderProgressReadout();
   const canvas = document.getElementById("cpu-stock-chart");
@@ -289,7 +320,10 @@ function updateStatsView(snap) {
   latestRemaining = snap.remaining_records ?? Math.max(0, latestTotalEstimated - latestProcessed);
   latestRemainingBytes = snap.remaining_bytes || 0;
   latestProgressPct = snap.progress_pct || 0;
-
+latestDupesDiscarded = snap.duplicates_discarded || 0;
+latestPhaseIndex = snap.phase_index || 0;
+latestPhaseName = snap.current_phase || "";
+latestExtensions = snap.extension_counts || {};
   const barProg = document.getElementById("bar-progress");
   if (barProg) barProg.style.width = `${Math.max(0, Math.min(100, latestProgressPct)).toFixed(1)}%`;
 
@@ -308,6 +342,10 @@ async function previewChosenSource(chosen) {
   hasChosenOrRunningSource = true;
   latestProcessed = 0;
   latestUsablePct = 0;
+  latestDupesDiscarded = 0; 
+  latestPhaseIndex = 0;
+   latestPhaseName = ""; 
+   latestExtensions = {};
   latestProgressPct = 0;
   latestRemaining = 0;
   latestTotalEstimated = 0;
@@ -335,6 +373,10 @@ function clearChosenSource() {
   hasChosenOrRunningSource = false;
   latestProcessed = 0;
   latestRemaining = 0;
+  latestDupesDiscarded = 0; 
+  latestPhaseIndex = 0; 
+  latestPhaseName = ""; 
+  latestExtensions = {};
   latestTotalEstimated = 0;
   latestRemainingBytes = 0;
   latestProgressPct = 0;
@@ -774,6 +816,7 @@ async function refreshResumableBanner() {
       banner.hidden = false;
       txt.textContent = `Saved progress: ${info.records_processed} processed, ${info.remaining_staged} staged (${info.source_path})`;
       hasChosenOrRunningSource = true;
+      resumableSourcePath = info.source_path || "";
       latestProcessed = info.records_processed || 0;
       latestRemaining = info.remaining_staged || 0;
       latestTotalEstimated = latestProcessed + latestRemaining;
@@ -893,6 +936,7 @@ document.getElementById("btn-run-pipeline")?.addEventListener("click", async () 
     updateStatsView(snap);
     setStatus(`Done — ${snap.total_records} records processed (${snap.usable_count} usable, ${snap.dirty_wasted_count} dirty).`);
     clearChosenSource();
+    promptSaveDataCard(snap, path);
     feedbackOffset = 0;
     await refreshFeedbackQueue();
   } catch (err) {
@@ -920,6 +964,7 @@ document.getElementById("btn-resume-pipeline")?.addEventListener("click", async 
     updateStatsView(snap);
     setStatus(`Resumed & finished — ${snap.total_records} total records.`);
     clearChosenSource();
+    promptSaveDataCard(snap, resumableSourcePath);
     feedbackOffset = 0;
     await refreshFeedbackQueue();
   } catch (err) {
@@ -1041,12 +1086,28 @@ document.getElementById("btn-ingest-data")?.addEventListener("click", async () =
   btn.disabled = true;
   outEl.textContent = "Ingesting approved records...";
   try {
-    const res = await invoke("run_model_ingestion", { strategy, maxRecords: 2000 });
+  const chunkTokens = Math.max(64, Math.floor(Number(document.getElementById("ingest-chunk-tokens")?.value || 512)));
+    const overlapTokens = Math.max(0, Math.floor(Number(document.getElementById("ingest-overlap-tokens")?.value || 64)));
+    const microbatchSize = Math.max(1, Math.floor(Number(document.getElementById("ingest-microbatch")?.value || 50)));
+
+    const res = await invoke("run_model_ingestion", {
+      strategy,
+      maxRecords: 2000,
+      dataCardId: selectedDataCard ? selectedDataCard.id : null,
+      options: {
+        chunk_tokens: chunkTokens,
+        chunk_overlap_tokens: overlapTokens,
+        microbatch_size: microbatchSize,
+      },
+    });
+    const sourceLabel = selectedDataCard ? `Data Card "${selectedDataCard.name}"` : "Active Approved Queue";
+    const batchPart = res.microbatches_written ? `\nMicrobatches: ${res.microbatches_written}` : "";
     outEl.textContent =
-      `Records Ingested: ${res.records_ingested}\n` +
+      `Source: ${sourceLabel}\n` +
+      `Records Ingested: ${res.records_ingested} | Chunks: ${res.chunks_written || res.records_ingested} | Est. Tokens: ${(res.estimated_tokens || 0).toLocaleString()}${batchPart}\n` +
       `Target Layers: ${res.crawl_map.target_layers.length}\n` +
       `Output Artifact: ${res.output_artifact || "none"}`;
-    appendVerbose(`Ingested ${res.records_ingested} approved record(s) -> ${res.output_artifact}`);
+    appendVerbose(`Ingested ${res.records_ingested} record(s) [${strategy}] -> ${res.output_artifact}`);
   } catch (err) {
     outEl.textContent = `Ingestion stopped: ${err}`;
     showErrorModal("Model Ingestion Failed", err);
@@ -1236,7 +1297,362 @@ listen?.("runtime-updates-ready", (ev) => {
     el.textContent = "Latest runtimes: " + ev.payload.map((u) => `${u.kind} ${u.tag_name}`).join(" | ");
   }
 });
+function extBadgeClass(ext) {
+  const known = ["rs", "py", "js", "ts", "json", "jsonl", "csv", "tsv", "xlsx", "xls", "html", "htm", "xml", "web", "md", "txt", "log", "text"];
+  return known.includes(ext) ? `ft-${ext}` : "ft-default";
+}
 
+function extColor(ext) {
+  const map = {
+    rs: "#fb923c", py: "#60a5fa", js: "#facc15", ts: "#facc15",
+    json: "#34d399", jsonl: "#34d399", csv: "#4ade80", tsv: "#4ade80",
+    xlsx: "#4ade80", xls: "#4ade80", html: "#f472b6", htm: "#f472b6",
+    xml: "#f472b6", web: "#f472b6", md: "#a78bfa", txt: "#a78bfa",
+    log: "#a78bfa", text: "#a78bfa",
+  };
+  return map[ext] || "#94a3b8";
+}
+
+function defaultCardNameFromPath(sourcePath) {
+  const clean = String(sourcePath || "").replace(/[\\/]+$/, "");
+  const base = clean.split(/[\\/]/).pop() || "dataset";
+  return base.replace(/\.[^.]+$/, "") || "dataset";
+}
+
+function promptSaveDataCard(snap, sourcePath) {
+  const banner = document.getElementById("save-card-banner");
+  if (!banner || !snap || !snap.total_records) return;
+
+  lastCompletedRun = {
+    runId: snap.run_id || null,
+    sourcePath: sourcePath || "",
+    duplicatesDiscarded: snap.duplicates_discarded || 0,
+  };
+
+  const nameInput = document.getElementById("card-name-input");
+  const catInput = document.getElementById("card-category-input");
+  const metaEl = document.getElementById("card-summary-meta");
+  const topCat = Object.entries(snap.category_counts || {})
+    .sort((a, b) => b[1] - a[1])[0]?.[0] || "general";
+  const extSummary = Object.entries(snap.extension_counts || {})
+    .map(([k, v]) => `.${k}: ${v}`)
+    .join(" • ");
+
+  if (nameInput) nameInput.value = defaultCardNameFromPath(sourcePath);
+  if (catInput) catInput.value = topCat;
+  if (metaEl) {
+    metaEl.textContent =
+      `${snap.total_records} kept (${snap.usable_count} usable, ${snap.duplicates_discarded || 0} dupes removed)` +
+      (extSummary ? ` | ${extSummary}` : "");
+  }
+  banner.hidden = false;
+}
+
+function updateSelectedCatalogUI() {
+  const pill = document.getElementById("selected-catalog-pill");
+  const clearBtn = document.getElementById("btn-clear-catalog");
+  if (!pill) return;
+  if (!selectedDataCard) {
+    pill.textContent = "Dataset Source: Active Approved Queue";
+    if (clearBtn) clearBtn.hidden = true;
+    return;
+  }
+  const topTypes = (selectedDataCard.file_types || [])
+    .slice(0, 3)
+    .map((ft) => `${ft.badge} ${ft.percentage.toFixed(0)}%`)
+    .join(", ");
+  pill.textContent =
+    `Data Card: ${selectedDataCard.name} [${selectedDataCard.category}] • ${selectedDataCard.approved_records} approved` +
+    (topTypes ? ` (${topTypes})` : "");
+  if (clearBtn) clearBtn.hidden = false;
+}
+
+async function refreshDataCatalog() {
+  const graphBtn = document.createElement("button");
+      graphBtn.className = "nav-btn";
+      graphBtn.style.width = "auto";
+      graphBtn.style.margin = "0";
+      graphBtn.style.padding = "7px 10px";
+      graphBtn.textContent = "Graph";
+      graphBtn.addEventListener("click", async () => {
+        const modal = document.getElementById("catalog-modal");
+        if (modal) modal.hidden = true;
+        await openDatasetGraph(card.id);
+      });
+      actions.appendChild(graphBtn);
+  const listEl = document.getElementById("catalog-cards-list");
+  const filter = (document.getElementById("catalog-search")?.value || "").trim().toLowerCase();
+  if (!listEl || !invoke) return;
+
+  try {
+    const cards = await invoke("list_data_cards");
+    listEl.replaceChildren();
+
+    const filtered = (cards || []).filter((c) => {
+      if (!filter) return true;
+      const ftText = (c.file_types || []).map((f) => `${f.ext} ${f.label}`).join(" ").toLowerCase();
+      return (
+        c.name.toLowerCase().includes(filter) ||
+        c.category.toLowerCase().includes(filter) ||
+        ftText.includes(filter)
+      );
+    });
+
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.fontSize = "0.84rem";
+      empty.style.color = "var(--text-muted)";
+      empty.textContent = cards.length === 0
+        ? "No saved Data Cards yet. Run a data pipeline and click 'Save Data Card'."
+        : "No Data Cards match your search filter.";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const card of filtered) {
+      const item = document.createElement("div");
+      item.className = "data-card-item";
+
+      const header = document.createElement("div");
+      header.className = "feedback-meta";
+
+      const title = document.createElement("span");
+      const dt = card.created_at ? new Date(card.created_at * 1000).toLocaleString() : "";
+      title.textContent = `${card.name}  [${card.category}]${dt ? ` • ${dt}` : ""}`;
+
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.gap = "6px";
+
+      const useBtn = document.createElement("button");
+      useBtn.className = "good-btn";
+      useBtn.textContent = "Use for Ingestion";
+      useBtn.addEventListener("click", () => {
+        selectedDataCard = card;
+        updateSelectedCatalogUI();
+        const modal = document.getElementById("catalog-modal");
+        if (modal) modal.hidden = true;
+        appendVerbose(`Selected Data Card "${card.name}" (${card.approved_records} approved records) for model ingestion.`);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "danger-btn compact";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        delBtn.disabled = true;
+        try {
+          await invoke("delete_data_card", { cardId: card.id });
+          if (selectedDataCard?.id === card.id) {
+            selectedDataCard = null;
+            updateSelectedCatalogUI();
+          }
+          await refreshDataCatalog();
+        } catch (err) {
+          showErrorModal("Delete Data Card Error", err);
+        }
+      });
+
+      actions.appendChild(useBtn);
+      actions.appendChild(delBtn);
+      header.appendChild(title);
+      header.appendChild(actions);
+
+      const metrics = document.createElement("div");
+      metrics.style.fontSize = "0.78rem";
+      metrics.style.color = "var(--text-muted)";
+      metrics.textContent =
+        `Records: ${card.total_records} | Usable: ${card.usable_records} | Approved: ${card.approved_records} | ` +
+        `Dupes discarded: ${card.duplicates_discarded} | Avg Readability: ${(card.avg_readability * 100).toFixed(0)}%`;
+
+      const bar = document.createElement("div");
+      bar.className = "filetype-bar";
+      const chips = document.createElement("div");
+      chips.className = "filetype-chips";
+
+      for (const ft of card.file_types || []) {
+        const seg = document.createElement("div");
+        seg.style.width = `${Math.max(2, ft.percentage).toFixed(1)}%`;
+        seg.style.background = extColor(ft.ext);
+        seg.title = `${ft.label}: ${ft.percentage.toFixed(1)}%`;
+        bar.appendChild(seg);
+
+        const chip = document.createElement("span");
+        chip.className = "filetype-chip";
+        const badge = document.createElement("span");
+        badge.className = `filetype-badge ${extBadgeClass(ft.ext)}`;
+        badge.textContent = ft.badge;
+        const txt = document.createElement("span");
+        txt.textContent = `${ft.label} ${ft.percentage.toFixed(1)}% (${ft.count})`;
+        chip.appendChild(badge);
+        chip.appendChild(txt);
+        chips.appendChild(chip);
+      }
+
+      item.appendChild(header);
+      item.appendChild(metrics);
+      if ((card.file_types || []).length > 0) {
+        item.appendChild(bar);
+        item.appendChild(chips);
+      }
+      listEl.appendChild(item);
+    }
+  } catch (err) {
+    showErrorModal("Data Catalog Error", err);
+  }
+}
+
+document.getElementById("btn-save-data-card")?.addEventListener("click", async () => {
+  if (!lastCompletedRun) return;
+  const name = document.getElementById("card-name-input")?.value.trim() || "";
+  const category = document.getElementById("card-category-input")?.value.trim() || "general";
+  const autoApprove = document.getElementById("card-auto-approve")?.checked ?? true;
+  const btn = document.getElementById("btn-save-data-card");
+  if (!name) {
+    showErrorModal("Missing Name", "Enter a name for this Data Card.");
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const card = await invoke("create_data_card", {
+      name,
+      category,
+      runId: lastCompletedRun.runId,
+      sourcePath: lastCompletedRun.sourcePath,
+      duplicatesDiscarded: lastCompletedRun.duplicatesDiscarded,
+      autoApproveUsable: autoApprove,
+    });
+    const banner = document.getElementById("save-card-banner");
+    if (banner) banner.hidden = true;
+    selectedDataCard = card;
+    updateSelectedCatalogUI();
+    await refreshFeedbackQueue();
+    appendVerbose(`Saved Data Card "${card.name}" (${card.approved_records} approved, ${card.total_records} total).`);
+  } catch (err) {
+    showErrorModal("Save Data Card Failed", err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.getElementById("btn-dismiss-data-card")?.addEventListener("click", () => {
+  const banner = document.getElementById("save-card-banner");
+  if (banner) banner.hidden = true;
+});
+
+document.getElementById("btn-open-catalog")?.addEventListener("click", async () => {
+  const modal = document.getElementById("catalog-modal");
+  if (modal) modal.hidden = false;
+  await refreshDataCatalog();
+});
+
+document.getElementById("btn-close-catalog")?.addEventListener("click", () => {
+  const modal = document.getElementById("catalog-modal");
+  if (modal) modal.hidden = true;
+});
+
+document.getElementById("btn-refresh-catalog")?.addEventListener("click", refreshDataCatalog);
+document.getElementById("catalog-search")?.addEventListener("input", refreshDataCatalog);
+
+document.getElementById("btn-clear-catalog")?.addEventListener("click", () => {
+  selectedDataCard = null;
+  updateSelectedCatalogUI();
+});
+window.UniversalDataGraph?.init();
+
+async function openDatasetGraph(cardId = null) {
+  try {
+    const payload = await invoke("get_dataset_graph", {
+      cardId: cardId ?? (selectedDataCard ? selectedDataCard.id : null),
+      maxRecords: 60,
+    });
+    switchTab("graph");
+    requestAnimationFrame(() => window.UniversalDataGraph?.loadPayload(payload));
+  } catch (err) {
+    showErrorModal("Dataset Graph Error", err);
+  }
+}
+
+async function openModelLayerGraph() {
+  const strategy = document.getElementById("ingest-strategy")?.value || "lora";
+  try {
+    const payload = await invoke("get_model_target_graph", { strategy });
+    switchTab("graph");
+    requestAnimationFrame(() => window.UniversalDataGraph?.loadPayload(payload));
+  } catch (err) {
+    showErrorModal("Model Layer Graph Error", err);
+  }
+}
+
+async function runCodeAstGraph() {
+  const path = document.getElementById("code-graph-path")?.value.trim() || "";
+  if (!path) {
+    showErrorModal("No Code Path", "Pick a .rs / .py file or folder first.");
+    return;
+  }
+  try {
+    const payload = await invoke("analyze_code_graph", { path, maxFiles: 100 });
+    switchTab("graph");
+    requestAnimationFrame(() => window.UniversalDataGraph?.loadPayload(payload));
+  } catch (err) {
+    showErrorModal("Code AST Graph Error", err);
+  }
+}
+
+document.getElementById("btn-ws-dataset-graph")?.addEventListener("click", () => openDatasetGraph());
+document.getElementById("btn-ws-model-graph")?.addEventListener("click", openModelLayerGraph);
+document.getElementById("btn-graph-load-dataset")?.addEventListener("click", () => openDatasetGraph());
+document.getElementById("btn-graph-load-model")?.addEventListener("click", openModelLayerGraph);
+document.getElementById("btn-graph-analyze-code")?.addEventListener("click", runCodeAstGraph);
+
+document.getElementById("btn-graph-pick-file")?.addEventListener("click", async () => {
+  try {
+    const chosen = await invoke("pick_code_path", { folder: false });
+    if (chosen) {
+      const inp = document.getElementById("code-graph-path");
+      if (inp) inp.value = chosen;
+      await runCodeAstGraph();
+    }
+  } catch (err) {
+    showErrorModal("Code Picker Error", err);
+  }
+});
+
+document.getElementById("btn-graph-pick-folder")?.addEventListener("click", async () => {
+  try {
+    const chosen = await invoke("pick_code_path", { folder: true });
+    if (chosen) {
+      const inp = document.getElementById("code-graph-path");
+      if (inp) inp.value = chosen;
+      await runCodeAstGraph();
+    }
+  } catch (err) {
+    showErrorModal("Code Folder Error", err);
+  }
+});
+
+document.getElementById("btn-graph-fit")?.addEventListener("click", () => {
+  window.UniversalDataGraph?.fitCamera();
+  window.UniversalDataGraph?.resize();
+});
+
+document.getElementById("btn-graph-toggle-mode")?.addEventListener("click", () => {
+  window.UniversalDataGraph?.toggleMode();
+});
+
+document.getElementById("graph-search-input")?.addEventListener("input", (e) => {
+  window.UniversalDataGraph?.updateSearchMatches(e.target.value);
+});
+
+document.getElementById("graph-search-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    window.UniversalDataGraph?.focusFirstMatch();
+  }
+});
+
+document.getElementById("btn-graph-focus-match")?.addEventListener("click", () => {
+  window.UniversalDataGraph?.focusFirstMatch();
+});
 if (document.getElementById("cap-details")) {
   invoke?.("get_system_capability", { modelGb: 4.5, training: false }).then((res) => {
     const c = res.capability;

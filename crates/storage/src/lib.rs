@@ -1,5 +1,5 @@
 pub mod feedback_store;
-
+pub mod data_catalog;
 use core_types::{
     AppError, DataRecord, ModelEvaluation, PipelineStage, Result, ResumableRunInfo, UsabilityReport,
 };
@@ -155,18 +155,19 @@ impl AppStorage {
                 .prepare(
                     r#"
                     INSERT INTO data_records (
-                        id, source_uri, raw_content, cleaned_content, categories_json,
-                        readability_score, noise_ratio, is_usable, flags_json, stage
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                    ON CONFLICT(id) DO UPDATE SET
-                        cleaned_content = excluded.cleaned_content,
-                        categories_json = excluded.categories_json,
-                        readability_score = excluded.readability_score,
-                        noise_ratio = excluded.noise_ratio,
-                        is_usable = excluded.is_usable,
-                        flags_json = excluded.flags_json,
-                        stage = excluded.stage,
-                        updated_at = unixepoch()
+                     id, source_uri, raw_content, cleaned_content, categories_json,
+                     readability_score, noise_ratio, is_usable, flags_json, stage, run_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                     cleaned_content = excluded.cleaned_content,
+                     categories_json = excluded.categories_json,
+                     readability_score = excluded.readability_score,
+                     noise_ratio = excluded.noise_ratio,
+                     is_usable = excluded.is_usable,
+                     flags_json = excluded.flags_json,
+                     stage = excluded.stage,
+                     run_id = excluded.run_id,
+                     updated_at = unixepoch()
                     "#,
                 )
                 .map_err(|e| AppError::Storage(e.to_string()))?;
@@ -200,7 +201,8 @@ impl AppStorage {
                     r.usability.noise_ratio,
                     if r.usability.is_usable { 1 } else { 0 },
                     flags,
-                    stage
+                    stage,
+                    run_id
                 ])
                 .map_err(|e| AppError::Storage(e.to_string()))?;
 
@@ -262,7 +264,29 @@ impl AppStorage {
         }
         Ok(batch)
     }
-
+    pub fn delete_staged_ids(&self, ids: &[Uuid]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM temp_staging WHERE id = ?1")
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+            for id in ids {
+                stmt.execute(params![id.to_string()])
+                    .map_err(|e| AppError::Storage(e.to_string()))?;
+            }
+        }
+        tx.commit().map_err(|e| AppError::Storage(e.to_string()))?;
+        Ok(())
+    }
     pub fn get_resumable_run(&self) -> Result<Option<ResumableRunInfo>> {
         let conn = self
             .conn
@@ -414,7 +438,25 @@ impl AppStorage {
                 install_path TEXT NOT NULL,
                 last_checked_at INTEGER NOT NULL
             );
+CREATE TABLE IF NOT EXISTS data_cards (
+             id TEXT PRIMARY KEY,
+             name TEXT NOT NULL,
+             category TEXT NOT NULL,
+             source_path TEXT NOT NULL,
+             created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+             total_records INTEGER NOT NULL,
+             approved_records INTEGER NOT NULL,
+             usable_records INTEGER NOT NULL,
+             duplicates_discarded INTEGER NOT NULL DEFAULT 0,
+             avg_readability REAL NOT NULL,
+             file_types_json TEXT NOT NULL
+         );
 
+         CREATE TABLE IF NOT EXISTS data_card_records (
+             card_id TEXT NOT NULL REFERENCES data_cards(id) ON DELETE CASCADE,
+             record_id TEXT NOT NULL,
+             PRIMARY KEY (card_id, record_id)
+         );
             CREATE TABLE IF NOT EXISTS pipeline_runs (
                 run_id TEXT PRIMARY KEY,
                 source_kind TEXT NOT NULL,
@@ -426,7 +468,24 @@ impl AppStorage {
             "#,
         )
         .map_err(|e| AppError::Storage(e.to_string()))?;
-
+let has_run_id: bool = {
+         let mut stmt = conn
+             .prepare("PRAGMA table_info(data_records)")
+             .map_err(|e| AppError::Storage(e.to_string()))?;
+         let mut rows = stmt.query([]).map_err(|e| AppError::Storage(e.to_string()))?;
+         let mut found = false;
+         while let Some(row) = rows.next().map_err(|e| AppError::Storage(e.to_string()))? {
+             if row.get::<_, String>(1).unwrap_or_default() == "run_id" {
+                 found = true;
+                 break;
+             }
+         }
+         found
+     };
+     if !has_run_id {
+         conn.execute("ALTER TABLE data_records ADD COLUMN run_id TEXT", [])
+             .map_err(|e| AppError::Storage(e.to_string()))?;
+     }
         Ok(())
     }
 

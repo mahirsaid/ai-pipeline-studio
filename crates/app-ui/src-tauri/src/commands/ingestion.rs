@@ -1,18 +1,28 @@
+
 use crate::state::AppState;
 use model_engine::ingestion::{
-    crawl_model_target_layers, ingest_approved_records, IngestionOutcome, IngestionStrategy,
-    ModelCrawlMap,
+    crawl_model_target_layers, ingest_approved_records_with_options, IngestionOptions,
+    IngestionOutcome, IngestionStrategy, ModelCrawlMap,
 };
 use tauri::State;
 
-fn parse_strategy(strategy: &str) -> Result<IngestionStrategy, String> {
-    match strategy.to_lowercase().as_str() {
+pub(crate) fn parse_strategy(strategy: &str) -> Result<IngestionStrategy, String> {
+    match strategy.trim().to_lowercase().as_str() {
         "lora" | "lora_fine_tune" | "lorafinetunedataset" => {
             Ok(IngestionStrategy::LoraFineTuneDataset)
         }
+        "pretrain" | "pretraining" | "pretraining_corpus" | "pretrainingcorpus" => {
+            Ok(IngestionStrategy::PretrainingCorpus)
+        }
+        "sft" | "supervised_fine_tuning" | "supervisedfinetuning" => {
+            Ok(IngestionStrategy::SupervisedFineTuning)
+        }
         "rag" | "rag_context" | "ragcontextinjection" => Ok(IngestionStrategy::RagContextInjection),
+        "stream" | "streaming" | "microbatch" | "api" | "lambda" | "streamingmicrobatchapi" => {
+            Ok(IngestionStrategy::StreamingMicrobatchApi)
+        }
         other => Err(format!(
-            "Unsupported ingestion strategy '{other}'. Use 'lora' or 'rag'."
+            "Unsupported ingestion strategy '{other}'. Use 'lora', 'pretrain', 'sft', 'rag', or 'stream'."
         )),
     }
 }
@@ -35,6 +45,8 @@ pub async fn run_model_ingestion(
     state: State<'_, AppState>,
     strategy: String,
     max_records: Option<usize>,
+    data_card_id: Option<String>,
+    options: Option<IngestionOptions>,
 ) -> Result<IngestionOutcome, String> {
     let strat = parse_strategy(&strategy)?;
     let profile = {
@@ -46,14 +58,27 @@ pub async fn run_model_ingestion(
     };
 
     let limit = max_records.unwrap_or(2000).clamp(1, 10_000);
-    let records = state
-        .storage
-        .load_approved_records(limit)
-        .map_err(|e| e.to_string())?;
+    let records = match data_card_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(card_id) => state
+            .storage
+            .load_approved_records_for_card(card_id, limit)
+            .map_err(|e| e.to_string())?,
+        None => state
+            .storage
+            .load_approved_records(limit)
+            .map_err(|e| e.to_string())?,
+    };
 
+    let opts = options.unwrap_or_default();
     let out_dir = state.data_dir.join("ingestion_artifacts");
-    tokio::task::spawn_blocking(move || ingest_approved_records(&profile, &records, strat, out_dir))
-        .await
-        .map_err(|e| format!("Ingestion task error: {e}"))?
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        ingest_approved_records_with_options(&profile, &records, strat, out_dir, &opts)
+    })
+    .await
+    .map_err(|e| format!("Ingestion task error: {e}"))?
+    .map_err(|e| e.to_string())
 }

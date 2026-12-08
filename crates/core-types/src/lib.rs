@@ -102,8 +102,9 @@ pub struct ResumableRunInfo {
     pub remaining_staged: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy,PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComputeDeviceMode {
+
     Auto,
     Cpu,
     Gpu,
@@ -117,6 +118,7 @@ impl Default for ComputeDeviceMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuBackendPreference {
+   
     Auto,
     Cuda,
     Vulkan,
@@ -220,4 +222,71 @@ pub struct ActiveRuntimeStatus {
     pub detected_devices: Vec<String>,
     #[serde(default)]
     pub runtime_diagnostic: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileTypeShare {
+    pub ext: String,
+    pub label: String,
+    pub badge: String,
+    pub count: usize,
+    pub percentage: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataCard {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub source_path: String,
+    pub created_at: i64,
+    pub total_records: usize,
+    pub approved_records: usize,
+    pub usable_records: usize,
+    pub duplicates_discarded: usize,
+    pub avg_readability: f32,
+    pub file_types: Vec<FileTypeShare>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub group: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub weight: usize,
+    #[serde(default)]
+    pub has_error: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    pub relation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphRoadblock {
+    pub file_path: String,
+    pub line: usize,
+    pub column: usize,
+    pub kind: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UniversalGraphPayload {
+    pub domain: String,
+    pub title: String,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    #[serde(default)]
+    pub roadblocks: Vec<GraphRoadblock>,
+    pub summary: String,
 }

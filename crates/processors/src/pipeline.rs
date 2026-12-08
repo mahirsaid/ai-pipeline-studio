@@ -6,15 +6,23 @@ use crate::sort::SortProcessor;
 use crate::stats::{PipelineStatsSnapshot, StatsAccumulator};
 use crate::usability::UsabilityProcessor;
 use core_types::{AppError, DataRecord, ResourceSnapshot, Result};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use storage::AppStorage;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 pub struct PipelineControl {
     pub cancel: Arc<AtomicBool>,
     pub sample_resources: Arc<dyn Fn() -> ResourceSnapshot + Send + Sync>,
     pub resolve_threads: Arc<dyn Fn(bool) -> usize + Send + Sync>,
+}
+
+struct BatchOutcome {
+    unique: Vec<DataRecord>,
+    dropped_ids: Vec<Uuid>,
+    dropped_bytes: u64,
 }
 
 pub struct ProcessingPipeline {
@@ -81,7 +89,7 @@ impl ProcessingPipeline {
         let run_id = store.start_pipeline_run(source_kind, source_path)?;
         emit_status(
             &status_tx,
-            format!("Estimating workload & siphoning data from '{source_path}'..."),
+            format!("Phase 1/6 (Examining): estimating workload & siphoning '{source_path}'..."),
         );
 
         let src_est = source.clone();
@@ -92,11 +100,13 @@ impl ProcessingPipeline {
 
         let mut stats = StatsAccumulator::default();
         stats.set_estimated_totals(est_records, est_bytes);
+        stats.set_run_id(&run_id);
+        stats.set_phase(1, "Examining");
         if let Some(tx) = &progress_tx {
             let _ = tx.try_send(stats.snapshot());
         }
 
-        let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<DataRecord>>(2);
+        let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<DataRecord>>(4);
 
         let indexed = self.indexed.clone();
         let src_owned = source.clone();
@@ -111,6 +121,7 @@ impl ProcessingPipeline {
             })
         });
 
+        let seen_fingerprints = Arc::new(Mutex::new(HashSet::<(u64, u64)>::new()));
         let mut processed_total = 0usize;
         let mut batch_num = 0usize;
 
@@ -130,20 +141,37 @@ impl ProcessingPipeline {
             emit_status(
                 &status_tx,
                 format!(
-                    "Batch #{batch_num} ({raw_len} items): Sort → Readiness → Categories → Usability → Feedback ({target_threads} threads)..."
+                    "Batch #{batch_num} ({raw_len} items): Cleaning → Cleansing → Deduplicating → Categorizing → Scoring ({target_threads} threads)..."
                 ),
             );
 
-            let b = self.process_single_batch(batch, target_threads).await?;
-            processed_total += b.len();
-            store.commit_batch_and_clear_staging(&run_id, &b, processed_total)?;
-            stats.add_batch(&b);
+            let base_snap = stats.snapshot();
+            let outcome = self
+                .process_single_batch(
+                    batch,
+                    target_threads,
+                    Arc::clone(&seen_fingerprints),
+                    progress_tx.clone(),
+                    base_snap,
+                )
+                .await?;
+
+            let kept = outcome.unique.len();
+            let dropped = outcome.dropped_ids.len();
+            processed_total += kept;
+
+            store.commit_batch_and_clear_staging(&run_id, &outcome.unique, processed_total)?;
+            store.delete_staged_ids(&outcome.dropped_ids)?;
+
+            stats.add_batch(&outcome.unique);
+            stats.add_duplicates(dropped, outcome.dropped_bytes);
+            stats.set_phase(6, "Scoring");
             let snap = stats.snapshot();
 
             emit_status(
                 &status_tx,
                 format!(
-                    "Batch #{batch_num} committed — {processed_total} processed, {} remaining ({} usable, {} dirty).",
+                    "Batch #{batch_num} committed — {kept} kept, {dropped} dupes discarded, {} remaining ({} usable, {} dirty).",
                     snap.remaining_records, snap.usable_count, snap.dirty_wasted_count
                 ),
             );
@@ -158,7 +186,12 @@ impl ProcessingPipeline {
             Ok(Ok(_)) => {
                 store.mark_run_status(&run_id, "completed", processed_total)?;
                 store.purge_temp_staging()?;
-                Ok(stats.snapshot())
+                stats.mark_complete();
+                let final_snap = stats.snapshot();
+                if let Some(tx) = &progress_tx {
+                    let _ = tx.try_send(final_snap.clone());
+                }
+                Ok(final_snap)
             }
             Ok(Err(AppError::Cancelled(msg))) => {
                 store.mark_run_status(&run_id, "cancelled", processed_total)?;
@@ -183,6 +216,7 @@ impl ProcessingPipeline {
     pub async fn resume_controlled(
         &self,
         run_id: &str,
+        
         already_processed: usize,
         store: &AppStorage,
         control: &PipelineControl,
@@ -199,11 +233,14 @@ impl ProcessingPipeline {
 
         let mut stats = StatsAccumulator::default();
         stats.seed_processed_count(already_processed);
+        stats.set_run_id(run_id);
         stats.set_estimated_totals(already_processed + remaining_staged, 0);
+        stats.set_phase(1, "Examining");
         if let Some(tx) = &progress_tx {
             let _ = tx.try_send(stats.snapshot());
         }
 
+        let seen_fingerprints = Arc::new(Mutex::new(HashSet::<(u64, u64)>::new()));
         let mut processed_total = already_processed;
         let mut batch_num = 0usize;
 
@@ -228,16 +265,33 @@ impl ProcessingPipeline {
                 format!("Resuming batch #{batch_num} ({raw_len} staged items, {target_threads} threads)..."),
             );
 
-            let b = self.process_single_batch(batch, target_threads).await?;
-            processed_total += b.len();
-            store.commit_batch_and_clear_staging(run_id, &b, processed_total)?;
-            stats.add_batch(&b);
+            let base_snap = stats.snapshot();
+            let outcome = self
+                .process_single_batch(
+                    batch,
+                    target_threads,
+                    Arc::clone(&seen_fingerprints),
+                    progress_tx.clone(),
+                    base_snap,
+                )
+                .await?;
+
+            let kept = outcome.unique.len();
+            let dropped = outcome.dropped_ids.len();
+            processed_total += kept;
+
+            store.commit_batch_and_clear_staging(run_id, &outcome.unique, processed_total)?;
+            store.delete_staged_ids(&outcome.dropped_ids)?;
+
+            stats.add_batch(&outcome.unique);
+            stats.add_duplicates(dropped, outcome.dropped_bytes);
+            stats.set_phase(6, "Scoring");
             let snap = stats.snapshot();
 
             emit_status(
                 &status_tx,
                 format!(
-                    "Resume batch #{batch_num} committed — {processed_total} processed, {} remaining ({} usable, {} dirty).",
+                    "Resume batch #{batch_num} committed — {kept} kept, {dropped} dupes discarded, {} remaining ({} usable, {} dirty).",
                     snap.remaining_records, snap.usable_count, snap.dirty_wasted_count
                 ),
             );
@@ -250,14 +304,22 @@ impl ProcessingPipeline {
 
         store.mark_run_status(run_id, "completed", processed_total)?;
         store.purge_temp_staging()?;
-        Ok(stats.snapshot())
+        stats.mark_complete();
+        let final_snap = stats.snapshot();
+        if let Some(tx) = &progress_tx {
+            let _ = tx.try_send(final_snap.clone());
+        }
+        Ok(final_snap)
     }
 
     async fn process_single_batch(
         &self,
         batch: Vec<DataRecord>,
         target_threads: usize,
-    ) -> Result<Vec<DataRecord>> {
+        seen_fingerprints: Arc<Mutex<HashSet<(u64, u64)>>>,
+        progress_tx: Option<mpsc::Sender<PipelineStatsSnapshot>>,
+        base_snap: PipelineStatsSnapshot,
+    ) -> Result<BatchOutcome> {
         let sort = self.sort;
         let readiness = self.readiness.clone();
         let categories = self.categories;
@@ -266,11 +328,30 @@ impl ProcessingPipeline {
 
         tokio::task::spawn_blocking(move || {
             crate::run_in_sized_pool(target_threads, move || {
-                let b = sort.process_sync(batch)?;
-                let b = readiness.process_sync(b)?;
-                let b = categories.process_sync(b)?;
+                emit_phase(&progress_tx, &base_snap, 2, "Cleaning");
+                let b = readiness.process_sync(batch)?;
+
+                emit_phase(&progress_tx, &base_snap, 3, "Cleansing");
+                let b = readiness.cleanse_sync(b)?;
+
+                emit_phase(&progress_tx, &base_snap, 4, "Deduplicating");
+                let dedup = {
+                    let mut guard = seen_fingerprints.lock().unwrap_or_else(|e| e.into_inner());
+                    sort.dedup_with_seen(&mut guard, b)?
+                };
+
+                emit_phase(&progress_tx, &base_snap, 5, "Categorizing");
+                let b = categories.process_sync(dedup.unique)?;
+
+                emit_phase(&progress_tx, &base_snap, 6, "Scoring");
                 let b = usability.process_sync(b)?;
-                feedback.process_sync(b)
+                let unique = feedback.process_sync(b)?;
+
+                Ok(BatchOutcome {
+                    unique,
+                    dropped_ids: dedup.dropped_ids,
+                    dropped_bytes: dedup.dropped_bytes,
+                })
             })
         })
         .await
@@ -280,7 +361,7 @@ impl ProcessingPipeline {
         })?
     }
 
-    async fn throttle_if_needed(
+   async fn throttle_if_needed(
         &self,
         control: &PipelineControl,
         status_tx: &Option<mpsc::Sender<String>>,
@@ -291,7 +372,7 @@ impl ProcessingPipeline {
             }
             let resolved = (control.resolve_threads)(true);
             let snap = (control.sample_resources)();
-            if !snap.memory_pressure || resolved > 1 {
+            if !snap.memory_pressure || resolved > 1 || snap.available_ram_mb >= 512 {
                 return Ok(resolved);
             }
             if attempt == 0 {
@@ -306,6 +387,21 @@ impl ProcessingPipeline {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         Ok((control.resolve_threads)(false))
+    }
+}
+
+fn emit_phase(
+    progress_tx: &Option<mpsc::Sender<PipelineStatsSnapshot>>,
+    base: &PipelineStatsSnapshot,
+    phase_index: usize,
+    phase_name: &str,
+) {
+    if let Some(tx) = progress_tx {
+        let mut snap = base.clone();
+        snap.phase_index = phase_index;
+        snap.phase_total = 6;
+        snap.current_phase = phase_name.to_string();
+        let _ = tx.try_send(snap);
     }
 }
 

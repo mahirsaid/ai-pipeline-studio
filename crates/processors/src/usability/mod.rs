@@ -23,7 +23,7 @@ impl UsabilityProcessor {
     pub fn process_sync(&self, mut records: Vec<DataRecord>) -> Result<Vec<DataRecord>> {
         let min_r = self.min_readability;
         let max_n = self.max_noise_ratio;
-        records.par_iter_mut().for_each(|rec| {
+        records.par_iter_mut().with_max_len(32).for_each(|rec| {
             let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
             rec.usability = evaluate_usability(text, min_r, max_n);
             rec.stage = PipelineStage::EvaluatedUsability;

@@ -8,7 +8,7 @@ pub struct CategoriesProcessor;
 
 impl CategoriesProcessor {
     pub fn process_sync(&self, mut records: Vec<DataRecord>) -> Result<Vec<DataRecord>> {
-        records.par_iter_mut().for_each(|rec| {
+        records.par_iter_mut().with_max_len(32).for_each(|rec| {
             let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
             let lower = text.to_lowercase();
             let mut tags = Vec::new();

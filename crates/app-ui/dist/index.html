@@ -17,6 +17,7 @@
     <nav class="glass-panel" id="sidebar-nav" aria-label="Workspace Navigation">
       <h2 style="margin-top:0">Pipeline Studio</h2>
       <button class="nav-btn active-tab" id="tab-workspace">Workspace</button>
+      <button class="nav-btn" id="tab-graph">Data Graph (AST / Web)</button>
       <button class="nav-btn" id="tab-hub">Model Hub (HF / Ollama / GH)</button>
       <button class="nav-btn" id="tab-settings">Settings &amp; Runtimes</button>
       <hr style="border:none;border-top:1px solid var(--glass-border);margin:10px 0;" />
@@ -39,6 +40,10 @@
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <h3 style="margin:0">1. Stacked Data Progress &amp; Usability</h3>
           <button class="nav-btn" id="btn-toggle-view" style="width:auto;margin:0">View: Graph</button>
+          <div style="display:flex;gap:8px;align-items:center;">
+  <button class="nav-btn" id="btn-ws-dataset-graph" style="width:auto;margin:0">Dataset Graph</button>
+  <button class="nav-btn" id="btn-toggle-view" style="width:auto;margin:0">View: Graph</button>
+</div>
         </div>
 
         <div id="pipeline-status" aria-live="polite" style="margin-top:8px;font-size:0.88rem;color:var(--accent);">
@@ -50,7 +55,30 @@
           <button class="primary-btn" id="btn-resume-pipeline" style="width:auto;margin:0">Resume</button>
           <button class="nav-btn" id="btn-discard-pipeline" style="width:auto;margin:0">Discard</button>
         </div>
-
+        <div id="save-card-banner" class="save-card-banner" hidden>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;width:100%;">
+            <strong style="font-size:0.86rem;color:var(--good);">Pipeline Complete — Save as Reusable Data Card?</strong>
+            <span id="card-summary-meta" style="font-size:0.78rem;color:var(--text-muted);"></span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;width:100%;">
+            <input id="card-name-input" class="text-input" placeholder="Dataset name (e.g. rust-docs-clean)" style="flex:2;min-width:170px;" />
+            <input id="card-category-input" class="text-input" placeholder="Category (e.g. technical-docs)" style="flex:1;min-width:130px;" />
+            <label style="display:flex;align-items:center;gap:5px;font-size:0.78rem;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="card-auto-approve" checked />
+              Approve usable (&ge;55%)
+            </label>
+            <button class="good-btn" id="btn-save-data-card">Save Data Card</button>
+            <button class="nav-btn" id="btn-dismiss-data-card" style="width:auto;margin:0;padding:7px 11px;">Dismiss</button>
+          </div>
+        </div>
+<div id="phase-stepper" class="phase-stepper" hidden aria-live="polite">
+          <span class="phase-pill" data-phase="1">1. Examining</span>
+          <span class="phase-pill" data-phase="2">2. Cleaning</span>
+          <span class="phase-pill" data-phase="3">3. Cleansing</span>
+          <span class="phase-pill" data-phase="4">4. Deduplicating</span>
+          <span class="phase-pill" data-phase="5">5. Categorizing</span>
+          <span class="phase-pill" data-phase="6">6. Scoring</span>
+        </div>
         <div id="graph-view" class="compact-progress-row" hidden>
           <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px;">
             <div class="stacked-bar" style="height:10px;" role="progressbar" aria-label="Remaining workload progress">
@@ -130,12 +158,29 @@
 
           <hr style="border:none;border-top:1px solid var(--glass-border);margin:12px 0;" />
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <div class="catalog-source-row">
+            <div id="selected-catalog-pill" class="catalog-pill">
+              Dataset Source: Active Approved Queue
+            </div>
+            <button class="nav-btn" id="btn-open-catalog" style="width:auto;margin:0;padding:7px 12px;">Data Catalog</button>
+            <button class="nav-btn" id="btn-clear-catalog" style="width:auto;margin:0;padding:7px 10px;" hidden>Use Queue</button>
+          </div>
+           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <select id="ingest-strategy" class="select-input" aria-label="Ingestion Strategy">
               <option value="lora">LoRA Fine-Tune Dataset (.jsonl)</option>
-              <option value="rag">RAG Context Injection (.json)</option>
+              <option value="pretrain">Pretraining Corpus (.jsonl + .txt)</option>
+              <option value="sft">Supervised Fine-Tuning / SFT Pairs (.jsonl)</option>
+              <option value="rag">RAG Context Injection (Token-Chunked .json)</option>
+              <option value="stream">Streaming / Microbatch / API &amp; Lambda (.ndjson)</option>
             </select>
             <button class="nav-btn" id="btn-crawl-targets" style="width:auto;margin:0">Crawl Target Layers</button>
+            <button class="nav-btn" id="btn-ws-model-graph" style="width:auto;margin:0">Layer Graph</button>
             <button class="good-btn" id="btn-ingest-data">Ingest Approved Data</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:0.76rem;color:var(--text-muted);">
+            <label>Chunk Tokens <input type="number" id="ingest-chunk-tokens" class="text-input" value="512" min="64" max="8192" step="64" style="width:82px;display:inline-block;" /></label>
+            <label>Overlap <input type="number" id="ingest-overlap-tokens" class="text-input" value="64" min="0" max="1024" step="16" style="width:72px;display:inline-block;" /></label>
+            <label>Microbatch <input type="number" id="ingest-microbatch" class="text-input" value="50" min="1" max="1000" step="10" style="width:72px;display:inline-block;" /></label>
           </div>
           <pre id="ingest-info" style="font-size:0.8rem;color:var(--text-muted);white-space:pre-wrap;margin-top:8px;"></pre>
 
@@ -189,7 +234,67 @@
         </div>
       </section>
     </main>
+<main id="view-graph" hidden style="display:flex;flex-direction:column;gap:14px;">
+   <section class="glass-panel">
+     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+       <div>
+         <h3 id="graph-title" style="margin:0">Universal Interactive Data Graph</h3>
+         <div id="graph-summary" style="font-size:0.82rem;color:var(--accent);margin-top:4px;">
+           Inspect Code AST (.rs / .py + syntax roadblocks), Datasets / Data Cards, or Model Target Layers.
+         </div>
+       </div>
+       <div style="display:flex;gap:8px;flex-wrap:wrap;">
+         <button class="nav-btn" id="btn-graph-fit" style="width:auto;margin:0">Reset Zoom</button>
+         <button class="nav-btn" id="btn-graph-toggle-mode" style="width:auto;margin:0">View: Table</button>
+       </div>
+     </div>
 
+     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
+       <input id="code-graph-path" class="text-input" placeholder="Select .rs/.py file or code folder..." style="flex:1;min-width:200px;" />
+       <button class="nav-btn" id="btn-graph-pick-file" style="width:auto;margin:0">Pick .rs / .py File</button>
+       <button class="nav-btn" id="btn-graph-pick-folder" style="width:auto;margin:0">Pick Code Folder</button>
+       <button class="primary-btn" id="btn-graph-analyze-code" style="width:auto;margin:0">Crawl Code AST</button>
+       <button class="good-btn" id="btn-graph-load-dataset">Dataset Graph</button>
+       <button class="nav-btn" id="btn-graph-load-model" style="width:auto;margin:0">Model Layer Graph</button>
+     </div>
+
+     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
+       <input id="graph-search-input" class="text-input" placeholder="Search & highlight nodes (e.g. blk.5, attn_q, roadblock, fn_name, .rs)..." style="flex:1;min-width:220px;" />
+       <button class="nav-btn" id="btn-graph-focus-match" style="width:auto;margin:0">Focus Match</button>
+       <span id="graph-match-count" style="font-size:0.78rem;color:var(--text-muted);">0 nodes</span>
+     </div>
+
+     <div class="graph-legend">
+       <span><i class="legend-dot" style="background:#5ac8fa;"></i>Root / Dataset / Model</span>
+       <span><i class="legend-dot" style="background:#fb923c;"></i>Rust (.rs)</span>
+       <span><i class="legend-dot" style="background:#60a5fa;"></i>Python (.py)</span>
+       <span><i class="legend-dot" style="background:#a78bfa;"></i>Attention / Categories</span>
+       <span><i class="legend-dot" style="background:#34d399;"></i>MLP / JSON</span>
+       <span><i class="legend-dot" style="background:#ff6b7a;"></i>Syntax Roadblock / Error</span>
+     </div>
+   </section>
+
+   <section class="graph-workspace-grid">
+     <div class="glass-panel" style="padding:12px;">
+       <div id="graph-canvas-wrap" class="graph-canvas-wrap">
+         <canvas id="universal-graph-canvas"></canvas>
+       </div>
+       <div id="graph-table-view" class="runtime-list" hidden style="max-height:470px;margin-top:0;"></div>
+     </div>
+
+     <aside class="glass-panel" style="display:flex;flex-direction:column;gap:12px;">
+       <div>
+         <h4 style="margin:0 0 6px 0;">Node Inspector</h4>
+         <div id="graph-inspector"></div>
+       </div>
+       <hr style="border:none;border-top:1px solid var(--glass-border);margin:0;" />
+       <div>
+         <h4 style="margin:0 0 6px 0;">Syntax Roadblocks (ERROR / MISSING)</h4>
+         <div id="graph-roadblocks" class="runtime-list" style="max-height:220px;margin-top:0;"></div>
+       </div>
+     </aside>
+   </section>
+ </main>
     <main id="view-hub" hidden style="display:flex;flex-direction:column;gap:14px;">
       <section class="glass-panel">
         <h3 style="margin-top:0">Model Explorer (Hugging Face, Ollama &amp; GitHub)</h3>
@@ -453,7 +558,19 @@
       </section>
     </main>
   </div>
-
+<div id="catalog-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="catalog-modal-title" hidden>
+    <div class="modal-card catalog-modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+        <h3 id="catalog-modal-title" style="margin:0;color:var(--accent);">Data Catalog — Saved Cleaned Datasets</h3>
+        <button class="nav-btn" id="btn-close-catalog" style="width:auto;margin:0;padding:6px 12px;">Close</button>
+      </div>
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+        <input id="catalog-search" class="text-input" placeholder="Filter by card name, category, or file type (.rs, .py, .txt)..." style="flex:1;min-width:200px;" />
+        <button class="nav-btn" id="btn-refresh-catalog" style="width:auto;margin:0;">Refresh</button>
+      </div>
+      <div id="catalog-cards-list" class="catalog-grid" aria-live="polite"></div>
+    </div>
+  </div>
   <div id="error-modal" class="modal-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="error-modal-title" hidden>
     <div class="modal-card">
       <h3 id="error-modal-title" style="margin:0 0 8px 0;color:var(--bad);">Operation Blocked / Error</h3>
@@ -464,7 +581,7 @@
       </div>
     </div>
   </div>
-
+<script src="data_graph.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

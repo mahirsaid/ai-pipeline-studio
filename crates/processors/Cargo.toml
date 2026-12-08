@@ -10,7 +10,10 @@ tokio.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
+petgraph = "0.6"
+tree-sitter = "0.24"
+tree-sitter-rust = "0.23"
+tree-sitter-python = "0.23"
 uuid.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 csv = "1.3"

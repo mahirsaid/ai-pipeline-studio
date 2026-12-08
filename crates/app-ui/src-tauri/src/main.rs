@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+
 mod state;
 
 use core_types::{
@@ -460,10 +461,17 @@ fn main() {
             commands::runtimes::check_runtime_updates,
             commands::runtimes::get_recommended_runtimes,
             commands::runtimes::install_runtime_asset,
+            commands::catalog::create_data_card,
+            commands::catalog::list_data_cards,
+            commands::catalog::delete_data_card,
             commands::runtimes::get_active_runtime_status,
             commands::runtimes::unpack_saved_runtimes,
             commands::runtimes::run_model_prompt,
             commands::hub::search_hub_models,
+            commands::graph::pick_code_path,
+            commands::graph::analyze_code_graph,
+            commands::graph::get_dataset_graph,
+            commands::graph::get_model_target_graph,
             commands::hub::get_hub_model_files,
             commands::hub::download_hub_model,
             commands::hub::cancel_hub_download,

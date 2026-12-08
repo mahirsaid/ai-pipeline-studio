@@ -1,7 +1,7 @@
 use crate::DataProcessor;
 use async_trait::async_trait;
 use core_types::{DataRecord, PipelineStage, Result};
-
+use rayon::prelude::*; 
 #[derive(Clone)]
 pub struct FeedbackProcessor {
     /// If Some(threshold), records >= threshold auto-approve without blocking.
@@ -19,20 +19,20 @@ impl Default for FeedbackProcessor {
 
 impl FeedbackProcessor {
     pub fn process_sync(&self, mut records: Vec<DataRecord>) -> Result<Vec<DataRecord>> {
-        for rec in &mut records {
+        let thresh = self.auto_approve_threshold;
+        records.par_iter_mut().with_max_len(32).for_each(|rec| {
             if !rec.usability.is_usable {
                 rec.stage = PipelineStage::Rejected;
-                continue;
+                return;
             }
-
-            if let Some(thresh) = self.auto_approve_threshold {
-                if rec.usability.readability_score >= thresh {
+            if let Some(t) = thresh {
+                if rec.usability.readability_score >= t {
                     rec.stage = PipelineStage::ApprovedForIngestion;
-                    continue;
+                    return;
                 }
             }
             rec.stage = PipelineStage::AwaitingFeedback;
-        }
+        });
         Ok(records)
     }
 }
