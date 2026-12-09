@@ -24,6 +24,13 @@ struct BatchOutcome {
     dropped_ids: Vec<Uuid>,
     dropped_bytes: u64,
 }
+struct CommitOutcome {
+    batch_num: usize,
+    kept: usize,
+    dropped: usize,
+    dropped_bytes: u64,
+    unique: Vec<DataRecord>,
+}
 
 pub struct ProcessingPipeline {
     pub indexed: IndexedProcessor,
@@ -106,7 +113,7 @@ impl ProcessingPipeline {
             let _ = tx.try_send(stats.snapshot());
         }
 
-        let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<DataRecord>>(4);
+        let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<DataRecord>>(16);
 
         let indexed = self.indexed.clone();
         let src_owned = source.clone();
@@ -122,11 +129,17 @@ impl ProcessingPipeline {
         });
 
         let seen_fingerprints = Arc::new(Mutex::new(HashSet::<(u64, u64)>::new()));
-        let mut processed_total = 0usize;
+       let mut processed_total = 0usize;
         let mut batch_num = 0usize;
+        let mut pending_commit: Option<tokio::task::JoinHandle<Result<CommitOutcome>>> = None;
 
         while let Some(batch) = batch_rx.recv().await {
             if control.cancel.load(Ordering::Relaxed) {
+                if let Some(handle) = pending_commit.take() {
+                    if let Ok(Ok(done)) = handle.await {
+                        processed_total += done.kept;
+                    }
+                }
                 store.mark_run_status(&run_id, "cancelled", processed_total)?;
                 drop(batch_rx);
                 let _ = siphon_task.await;
@@ -156,30 +169,84 @@ impl ProcessingPipeline {
                 )
                 .await?;
 
-            let kept = outcome.unique.len();
-            let dropped = outcome.dropped_ids.len();
-            processed_total += kept;
+            if let Some(handle) = pending_commit.take() {
+                let done = handle.await.map_err(|e| AppError::Processor {
+                    stage: "storage",
+                    message: format!("Commit task failed: {e}"),
+                })??;
+                processed_total += done.kept;
+                stats.add_batch(&done.unique);
+                stats.add_duplicates(done.dropped, done.dropped_bytes);
+                stats.set_phase(6, "Scoring");
+                let snap = stats.snapshot();
+                emit_status(
+                    &status_tx,
+                    format!(
+                        "Batch #{} committed — {} kept, {} dupes discarded, {} remaining ({} usable, {} dirty).",
+                        done.batch_num,
+                        done.kept,
+                        done.dropped,
+                        snap.remaining_records,
+                        snap.usable_count,
+                        snap.dirty_wasted_count
+                    ),
+                );
+                if let Some(tx) = &progress_tx {
+                    let _ = tx.try_send(snap);
+                }
+            }
 
-            store.commit_batch_and_clear_staging(&run_id, &outcome.unique, processed_total)?;
-            store.delete_staged_ids(&outcome.dropped_ids)?;
+            let store_commit = store.clone();
+            let run_id_commit = run_id.clone();
+            let cur_batch_num = batch_num;
+            let next_total_hint = processed_total + outcome.unique.len();
+            pending_commit = Some(tokio::task::spawn_blocking(move || {
+                let kept = outcome.unique.len();
+                let dropped = outcome.dropped_ids.len();
+                store_commit.commit_batch_and_clear_staging(
+                    &run_id_commit,
+                    &outcome.unique,
+                    next_total_hint,
+                )?;
+                store_commit.delete_staged_ids(&outcome.dropped_ids)?;
+                Ok(CommitOutcome {
+                    batch_num: cur_batch_num,
+                    kept,
+                    dropped,
+                    dropped_bytes: outcome.dropped_bytes,
+                    unique: outcome.unique,
+                })
+            }));
 
-            stats.add_batch(&outcome.unique);
-            stats.add_duplicates(dropped, outcome.dropped_bytes);
+            tokio::task::yield_now().await;
+        }
+
+        if let Some(handle) = pending_commit.take() {
+            let done = handle.await.map_err(|e| AppError::Processor {
+                stage: "storage",
+                message: format!("Final commit task failed: {e}"),
+            })??;
+            processed_total += done.kept;
+            stats.add_batch(&done.unique);
+            stats.add_duplicates(done.dropped, done.dropped_bytes);
             stats.set_phase(6, "Scoring");
             let snap = stats.snapshot();
-
             emit_status(
                 &status_tx,
                 format!(
-                    "Batch #{batch_num} committed — {kept} kept, {dropped} dupes discarded, {} remaining ({} usable, {} dirty).",
-                    snap.remaining_records, snap.usable_count, snap.dirty_wasted_count
+                    "Batch #{} committed — {} kept, {} dupes discarded, {} remaining ({} usable, {} dirty).",
+                    done.batch_num,
+                    done.kept,
+                    done.dropped,
+                    snap.remaining_records,
+                    snap.usable_count,
+                    snap.dirty_wasted_count
                 ),
             );
-
             if let Some(tx) = &progress_tx {
                 let _ = tx.try_send(snap);
             }
-            tokio::task::yield_now().await;
+        
         }
 
         match siphon_task.await {

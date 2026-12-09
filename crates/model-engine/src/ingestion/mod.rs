@@ -3,8 +3,9 @@ use crate::loader::LoadedModelProfile;
 use core_types::{
     AppError, DataRecord, GraphEdge, GraphNode, PipelineStage, Result, UniversalGraphPayload,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Write, BufWriter};
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IngestionStrategy {
@@ -386,25 +387,43 @@ pub fn ingest_approved_records_with_options(
     let mut microbatches_written = 0usize;
     let mut secondary_artifacts = Vec::new();
 
+    
+
+   let worker_threads = crate::hardware::global_monitor().pipeline_worker_threads();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_threads)
+        .build()
+        .map_err(|e| AppError::Model(format!("Failed to build ingestion thread pool: {e}")))?;
+
     let artifact_path = match strategy {
         IngestionStrategy::LoraFineTuneDataset => {
             let path = work_dir
                 .as_ref()
                 .join(format!("{base_name}_lora_train.jsonl"));
-            let mut file = std::fs::File::create(&path)?;
-            for rec in &approved {
-                let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
-                let toks = estimate_tokens(text);
+            let prepared: Vec<(usize, String)> = pool.install(|| {
+                approved
+                    .par_iter()
+                    .map(|rec| {
+                        let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
+                        let toks = estimate_tokens(text);
+                        let row = serde_json::json!({
+                            "source": rec.source_uri,
+                            "categories": rec.categories,
+                            "estimated_tokens": toks,
+                            "text": text,
+                        });
+                        Ok((toks, row.to_string()))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+
+            let mut file = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path)?);
+            for (toks, line) in prepared {
                 estimated_tokens += toks;
                 chunks_written += 1;
-                let row = serde_json::json!({
-                    "source": rec.source_uri,
-                    "categories": rec.categories,
-                    "estimated_tokens": toks,
-                    "text": text,
-                });
-                writeln!(file, "{row}")?;
+                writeln!(file, "{line}")?;
             }
+            file.flush()?;
             Some(path)
         }
 
@@ -415,32 +434,45 @@ pub fn ingest_approved_records_with_options(
             let txt_path = work_dir
                 .as_ref()
                 .join(format!("{base_name}_pretrain_raw.txt"));
-            let mut jsonl_file = std::fs::File::create(&jsonl_path)?;
-            let mut txt_file = std::fs::File::create(&txt_path)?;
 
-            for rec in &approved {
-                let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
-                let chunks = chunk_text_by_tokens(
-                    text,
-                    options.chunk_tokens,
-                    options.chunk_overlap_tokens,
-                );
-                for (cidx, chunk) in chunks.iter().enumerate() {
-                    let toks = estimate_tokens(chunk);
-                    estimated_tokens += toks;
-                    chunks_written += 1;
-                    let row = serde_json::json!({
-                        "id": rec.id,
-                        "chunk_index": cidx,
-                        "source": rec.source_uri,
-                        "categories": rec.categories,
-                        "estimated_tokens": toks,
-                        "text": chunk,
-                    });
-                    writeln!(jsonl_file, "{row}")?;
-                    writeln!(txt_file, "{chunk}\n<|endoftext|>")?;
-                }
+            let prepared: Vec<(usize, String, String)> = pool.install(|| {
+                approved
+                    .par_iter()
+                    .flat_map_iter(|rec| {
+                        let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
+                        let chunks = chunk_text_by_tokens(
+                            text,
+                            options.chunk_tokens,
+                            options.chunk_overlap_tokens,
+                        );
+                        chunks.into_iter().enumerate().map(move |(cidx, chunk)| {
+                            let toks = estimate_tokens(&chunk);
+                            let row = serde_json::json!({
+                                "id": rec.id,
+                                "chunk_index": cidx,
+                                "source": rec.source_uri,
+                                "categories": rec.categories,
+                                "estimated_tokens": toks,
+                                "text": chunk,
+                            });
+                            (toks, row.to_string(), chunk)
+                        })
+                    })
+                    .collect()
+            });
+
+            let mut jsonl_file =
+                BufWriter::with_capacity(256 * 1024, std::fs::File::create(&jsonl_path)?);
+            let mut txt_file =
+                BufWriter::with_capacity(256 * 1024, std::fs::File::create(&txt_path)?);
+            for (toks, json_line, chunk) in prepared {
+                estimated_tokens += toks;
+                chunks_written += 1;
+                writeln!(jsonl_file, "{json_line}")?;
+                writeln!(txt_file, "{chunk}\n<|endoftext|>")?;
             }
+            jsonl_file.flush()?;
+            txt_file.flush()?;
             secondary_artifacts.push(txt_path);
             Some(jsonl_path)
         }
@@ -449,42 +481,56 @@ pub fn ingest_approved_records_with_options(
             let path = work_dir
                 .as_ref()
                 .join(format!("{base_name}_sft_pairs.jsonl"));
-            let mut file = std::fs::File::create(&path)?;
-            for rec in &approved {
-                let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
-                let chunks = chunk_text_by_tokens(
-                    text,
-                    options.chunk_tokens,
-                    options.chunk_overlap_tokens,
-                );
-                for chunk in chunks {
-                    let (instruction, input, output) =
-                        split_sft_pair(&chunk, &options.sft_instruction_prefix, &rec.categories);
-                    let toks = estimate_tokens(&instruction)
-                        + estimate_tokens(&input)
-                        + estimate_tokens(&output);
-                    estimated_tokens += toks;
-                    chunks_written += 1;
-                    let user_msg = if input.is_empty() {
-                        instruction.clone()
-                    } else {
-                        format!("{instruction}\n{input}")
-                    };
-                    let row = serde_json::json!({
-                        "source": rec.source_uri,
-                        "categories": rec.categories,
-                        "instruction": instruction,
-                        "input": input,
-                        "output": output,
-                        "messages": [
-                            { "role": "user", "content": user_msg },
-                            { "role": "assistant", "content": output }
-                        ],
-                        "estimated_tokens": toks,
-                    });
-                    writeln!(file, "{row}")?;
-                }
+
+            let prepared: Vec<(usize, String)> = pool.install(|| {
+                approved
+                    .par_iter()
+                    .flat_map_iter(|rec| {
+                        let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
+                        let chunks = chunk_text_by_tokens(
+                            text,
+                            options.chunk_tokens,
+                            options.chunk_overlap_tokens,
+                        );
+                        chunks.into_iter().map(move |chunk| {
+                            let (instruction, input, output) = split_sft_pair(
+                                &chunk,
+                                &options.sft_instruction_prefix,
+                                &rec.categories,
+                            );
+                            let toks = estimate_tokens(&instruction)
+                                + estimate_tokens(&input)
+                                + estimate_tokens(&output);
+                            let user_msg = if input.is_empty() {
+                                instruction.clone()
+                            } else {
+                                format!("{instruction}\n{input}")
+                            };
+                            let row = serde_json::json!({
+                                "source": rec.source_uri,
+                                "categories": rec.categories,
+                                "instruction": instruction,
+                                "input": input,
+                                "output": output,
+                                "messages": [
+                                    { "role": "user", "content": user_msg },
+                                    { "role": "assistant", "content": output }
+                                ],
+                                "estimated_tokens": toks,
+                            });
+                            (toks, row.to_string())
+                        })
+                    })
+                    .collect()
+            });
+
+            let mut file = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path)?);
+            for (toks, line) in prepared {
+                estimated_tokens += toks;
+                chunks_written += 1;
+                writeln!(file, "{line}")?;
             }
+            file.flush()?;
             Some(path)
         }
 
@@ -492,35 +538,45 @@ pub fn ingest_approved_records_with_options(
             let path = work_dir
                 .as_ref()
                 .join(format!("{base_name}_rag_context.json"));
-            let mut chunks_json = Vec::new();
-            for r in &approved {
-                let text = r.cleaned_content.as_deref().unwrap_or(&r.raw_content);
-                let parts = chunk_text_by_tokens(
-                    text,
-                    options.chunk_tokens,
-                    options.chunk_overlap_tokens,
-                );
-                let total_parts = parts.len();
-                for (cidx, chunk) in parts.into_iter().enumerate() {
-                    let toks = estimate_tokens(&chunk);
-                    estimated_tokens += toks;
-                    chunks_written += 1;
-                    chunks_json.push(serde_json::json!({
-                        "id": r.id,
-                        "chunk_index": cidx,
-                        "total_chunks": total_parts,
-                        "uri": r.source_uri,
-                        "categories": r.categories,
-                        "estimated_tokens": toks,
-                        "content": chunk,
-                    }));
-                }
+
+            let prepared: Vec<(usize, serde_json::Value)> = pool.install(|| {
+                approved
+                    .par_iter()
+                    .flat_map_iter(|r| {
+                        let text = r.cleaned_content.as_deref().unwrap_or(&r.raw_content);
+                        let parts = chunk_text_by_tokens(
+                            text,
+                            options.chunk_tokens,
+                            options.chunk_overlap_tokens,
+                        );
+                        let total_parts = parts.len();
+                        parts.into_iter().enumerate().map(move |(cidx, chunk)| {
+                            let toks = estimate_tokens(&chunk);
+                            let val = serde_json::json!({
+                                "id": r.id,
+                                "chunk_index": cidx,
+                                "total_chunks": total_parts,
+                                "uri": r.source_uri,
+                                "categories": r.categories,
+                                "estimated_tokens": toks,
+                                "content": chunk,
+                            });
+                            (toks, val)
+                        })
+                    })
+                    .collect()
+            });
+
+            let mut chunks_json = Vec::with_capacity(prepared.len());
+            for (toks, val) in prepared {
+                estimated_tokens += toks;
+                chunks_written += 1;
+                chunks_json.push(val);
             }
-            std::fs::write(
-                &path,
-                serde_json::to_vec_pretty(&chunks_json)
-                    .map_err(|e| AppError::Model(e.to_string()))?,
-            )?;
+
+            let file = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path)?);
+            serde_json::to_writer_pretty(file, &chunks_json)
+                .map_err(|e| AppError::Model(e.to_string()))?;
             Some(path)
         }
 
@@ -538,32 +594,41 @@ pub fn ingest_approved_records_with_options(
                 .as_ref()
                 .join(format!("{base_name}_stream_manifest.json"));
 
-            let mut ndjson_file = std::fs::File::create(&ndjson_path)?;
+            let mut ndjson_file =
+                BufWriter::with_capacity(256 * 1024, std::fs::File::create(&ndjson_path)?);
             let mut batch_files = Vec::new();
 
             for (seq, chunk_slice) in approved.chunks(batch_size).enumerate() {
                 microbatches_written += 1;
-                let mut batch_tokens = 0usize;
-                let mut events = Vec::with_capacity(chunk_slice.len());
+                let prepared: Vec<(usize, serde_json::Value, String)> = pool.install(|| {
+                    chunk_slice
+                        .par_iter()
+                        .map(|rec| {
+                            let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
+                            let toks = estimate_tokens(text);
+                            let ev = serde_json::json!({
+                                "event_type": "record.ingested",
+                                "batch_seq": seq + 1,
+                                "record_id": rec.id,
+                                "source_uri": rec.source_uri,
+                                "categories": rec.categories,
+                                "readability": rec.usability.readability_score,
+                                "estimated_tokens": toks,
+                                "payload": text,
+                            });
+                            let line = ev.to_string();
+                            (toks, ev, line)
+                        })
+                        .collect()
+                });
 
-                for rec in chunk_slice {
-                    let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
-                    let toks = estimate_tokens(text);
+                let mut batch_tokens = 0usize;
+                let mut events = Vec::with_capacity(prepared.len());
+                for (toks, ev, line) in prepared {
                     batch_tokens += toks;
                     estimated_tokens += toks;
                     chunks_written += 1;
-
-                    let ev = serde_json::json!({
-                        "event_type": "record.ingested",
-                        "batch_seq": seq + 1,
-                        "record_id": rec.id,
-                        "source_uri": rec.source_uri,
-                        "categories": rec.categories,
-                        "readability": rec.usability.readability_score,
-                        "estimated_tokens": toks,
-                        "payload": text,
-                    });
-                    writeln!(ndjson_file, "{ev}")?;
+                    writeln!(ndjson_file, "{line}")?;
                     events.push(ev);
                 }
 
@@ -576,14 +641,14 @@ pub fn ingest_approved_records_with_options(
                     "records": events,
                 });
                 let batch_path = stream_dir.join(format!("batch_{:04}.json", seq + 1));
-                std::fs::write(
-                    &batch_path,
-                    serde_json::to_vec_pretty(&envelope)
-                        .map_err(|e| AppError::Model(e.to_string()))?,
-                )?;
+                let batch_file =
+                    BufWriter::with_capacity(128 * 1024, std::fs::File::create(&batch_path)?);
+                serde_json::to_writer_pretty(batch_file, &envelope)
+                    .map_err(|e| AppError::Model(e.to_string()))?;
                 batch_files.push(batch_path.to_string_lossy().into_owned());
                 secondary_artifacts.push(batch_path);
             }
+            ndjson_file.flush()?;
 
             let manifest = serde_json::json!({
                 "model_name": profile.model_name,

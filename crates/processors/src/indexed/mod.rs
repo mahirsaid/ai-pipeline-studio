@@ -1,5 +1,6 @@
 use calamine::{open_workbook_auto, Data, Reader};
 use core_types::{AppError, DataRecord, PipelineStage, Result, UsabilityReport};
+use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -203,7 +204,7 @@ pub struct IndexedProcessor {
 
 impl Default for IndexedProcessor {
     fn default() -> Self {
-        Self { batch_size: 750 }
+        Self { batch_size: 2000 }
     }
 }
 
@@ -298,7 +299,7 @@ impl IndexedProcessor {
             IndexSource::TextFile(path) => {
                 reject_binary_file(path)?;
                 let file = File::open(path)?;
-                let reader = BufReader::new(file);
+                let reader = BufReader::with_capacity(256 * 1024, file);
                 let uri_base = path.display().to_string();
                 let mut batch = Vec::with_capacity(self.batch_size);
                 let mut chunk = String::new();
@@ -339,6 +340,7 @@ impl IndexedProcessor {
                     })?;
 
                 let headers = rdr.headers().ok().cloned();
+                
                 let mut batch = Vec::with_capacity(self.batch_size);
 
                 for (idx, rec) in rdr.records().enumerate() {
@@ -435,7 +437,8 @@ impl IndexedProcessor {
             IndexSource::JsonFile(path) => {
                 reject_binary_file(path)?;
                 let file = File::open(path)?;
-                let root: serde_json::Value = serde_json::from_reader(BufReader::new(file))
+                let reader = BufReader::with_capacity(256 * 1024, file);
+                let root: serde_json::Value = serde_json::from_reader(BufReader::with_capacity(256 * 1024, file))
                     .map_err(|e| AppError::Processor {
                         stage: "indexed",
                         message: format!("Invalid JSON file: {e}"),
@@ -528,56 +531,65 @@ impl IndexedProcessor {
                 flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
             }
 
-            IndexSource::Directory(dir) => {
-                total += self.read_dir_recursive(dir, store, cancel, &mut on_batch)?;
-            }
-        }
-        Ok(total)
-    }
-
-    fn read_dir_recursive<F>(
-        &self,
-        dir: &Path,
-        store: &AppStorage,
-        cancel: &AtomicBool,
-        on_batch: &mut F,
-    ) -> Result<usize>
-    where
-        F: FnMut(Vec<DataRecord>) -> Result<()>,
-    {
-        let mut total = 0usize;
-        let mut batch = Vec::with_capacity(self.batch_size);
-
-        for entry in std::fs::read_dir(dir)? {
-            check_cancel(cancel)?;
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                total += self.read_dir_recursive(&path, store, cancel, on_batch)?;
-            } else if matches!(
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_lowercase())
-                    .as_deref(),
-                Some("txt" | "html" | "htm" | "md" | "log" | "xml")
-            ) {
-                if reject_binary_file(&path).is_err() {
-                    continue;
-                }
-                let content = std::fs::read_to_string(&path)?;
-                if content.trim().is_empty() {
-                    continue;
-                }
-                push_record(&mut batch, path.display().to_string(), content);
-                if batch.len() >= self.batch_size {
-                    flush_batch(&mut batch, store, &mut total, on_batch)?;
+           IndexSource::Directory(dir) => {
+                let mut files = Vec::new();
+                collect_dir_files(dir, cancel, &mut files)?;
+                for path_chunk in files.chunks(self.batch_size) {
+                    check_cancel(cancel)?;
+                    let mut batch: Vec<DataRecord> = path_chunk
+                        .par_iter()
+                        .filter_map(|path| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let bytes = std::fs::read(path).ok()?;
+                            let probe_len = bytes.len().min(4096);
+                            if bytes[..probe_len].contains(&0) {
+                                return None;
+                            }
+                            let content = String::from_utf8(bytes).ok()?;
+                            if content.trim().is_empty() {
+                                return None;
+                            }
+                            Some(DataRecord {
+                                id: Uuid::new_v4(),
+                                source_uri: path.display().to_string(),
+                                raw_content: content,
+                                cleaned_content: None,
+                                categories: Vec::new(),
+                                usability: UsabilityReport::default(),
+                                stage: PipelineStage::Indexed,
+                            })
+                        })
+                        .collect();
+                    flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
                 }
             }
         }
-        flush_batch(&mut batch, store, &mut total, on_batch)?;
         Ok(total)
     }
 }
+
+fn collect_dir_files(dir: &Path, cancel: &AtomicBool, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        check_cancel(cancel)?;
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_dir_files(&path, cancel, out)?;
+        } else if matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_lowercase())
+                .as_deref(),
+            Some("txt" | "html" | "htm" | "md" | "log" | "xml")
+        ) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 
 fn cell_to_string(cell: &Data) -> String {
     match cell {

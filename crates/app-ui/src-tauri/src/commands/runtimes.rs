@@ -5,7 +5,8 @@ use model_engine::runtime_mgr::{
     find_llama_executable, probe_llama_devices, run_gguf_with_runtime, RecommendedAsset,
     RuntimeInferenceOutput, RuntimeManager, RuntimeReleaseAsset, RuntimeReleaseInfo,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
 use tauri::State;
 fn is_llamacpp_entry(id: &str, path: &str) -> bool {
     let id_lower = id.to_lowercase();
@@ -23,6 +24,60 @@ fn is_gpu_runtime(id: &str, path: &str) -> bool {
         || combined.contains("directml")
         || combined.contains("gpu")
 }
+fn dir_has_any_file(dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            return true;
+        }
+        if depth > 0 && p.is_dir() && dir_has_any_file(&p, depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_has_dll_prefix(dir: &Path, prefix: &str, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                let lower = name.to_lowercase();
+                if lower.starts_with(prefix) && lower.ends_with(".dll") {
+                    return true;
+                }
+            }
+        } else if depth > 0 && p.is_dir() && dir_has_dll_prefix(&p, prefix, depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn runtime_entry_exists_on_disk(id: &str, path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    if path.is_file() {
+        return true;
+    }
+    let id_lower = id.to_lowercase();
+    if id_lower.contains("cudart-companion") {
+        dir_has_dll_prefix(path, "cudart64_", 2)
+    } else if id_lower.contains("onnxruntime") {
+        dir_has_any_file(path, 2)
+    } else {
+        find_llama_executable(path).is_some()
+    }
+}
+
+/// Automatically unpacks any `.zip` entries and prunes runtimes deleted from disk.
 
 /// Automatically unpacks any previously downloaded `.zip` entries in runtime_registry.
 fn ensure_unpacked_runtimes(
@@ -351,13 +406,18 @@ pub async fn get_recommended_runtimes(
 ) -> Result<serde_json::Value, String> {
     let cap = profile_system();
     let force_refresh = force.unwrap_or(false);
+    let mut fetch_error: Option<String> = None;
     let mut cached = state.boot_updates.lock().await;
     if force_refresh || cached.is_empty() {
-        *cached = state
-            .runtime_mgr
-            .check_updates_on_boot(force_refresh)
-            .await
-            .map_err(|e| e.to_string())?;
+        match state.runtime_mgr.check_updates_on_boot(force_refresh).await {
+            Ok(updates) => *cached = updates,
+            Err(e) => {
+                if force_refresh {
+                    return Err(e.to_string());
+                }
+                fetch_error = Some(e.to_string());
+            }
+        }
     }
     let recommended: Vec<RecommendedAsset> = RuntimeManager::recommend_assets(&cached, &cap);
     let installed = ensure_unpacked_runtimes(&state)?;
@@ -365,7 +425,8 @@ pub async fn get_recommended_runtimes(
     Ok(serde_json::json!({
         "capability": cap,
         "recommended_assets": recommended,
-        "installed": installed
+        "installed": installed,
+        "fetch_error": fetch_error
     }))
 }
 

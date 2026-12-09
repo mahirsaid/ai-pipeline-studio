@@ -82,7 +82,8 @@ function switchTab(tab) {
   if (tab === "settings") {
     loadSettingsUI();
     refreshActiveRuntimeStatus();
-  } else if (tab === "hub") {
+    refreshRuntimesPanel(false);
+  }  else if (tab === "hub") {
     refreshLocalModels();
   } else if (tab === "graph") {
     requestAnimationFrame(() => window.UniversalDataGraph?.resize());
@@ -676,9 +677,16 @@ async function refreshRuntimesPanel(force = false) {
         installedEl.appendChild(row);
       }
     }
-    if (statusEl && assets.length > 0) {
-      statusEl.textContent = `Found ${assets.length} compatible build(s) for ${data.capability?.arch || "host"}.`;
+    if (statusEl) {
+      if (data.fetch_error) {
+        statusEl.textContent = `Refreshed installed runtimes from disk (update check skipped: ${data.fetch_error}).`;
+      } else if (assets.length > 0) {
+        statusEl.textContent = `Found ${assets.length} compatible build(s) for ${data.capability?.arch || "host"}.`;
+      } else {
+        statusEl.textContent = "Refreshed installed runtimes from disk.";
+      }
     }
+    await refreshActiveRuntimeStatus();
   } catch (err) {
     if (statusEl) statusEl.textContent = `Refresh failed: ${err}`;
     showErrorModal("Runtime Refresh Error", err);

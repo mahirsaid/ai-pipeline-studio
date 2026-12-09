@@ -214,23 +214,34 @@ impl ResourceMonitor {
             ComputeDeviceMode::Gpu => "GPU",
         };
 
+       let pipeline_threads = if let Some(explicit) = cfg.max_cpu_threads {
+            explicit.clamp(1, logical_cores)
+        } else if memory_pressure && !cfg.allow_full_cpu_override {
+            1
+        } else if cfg.allow_full_cpu_override {
+            logical_cores
+        } else if cfg.allow_burst {
+            logical_cores
+                .saturating_sub(2)
+                .max((logical_cores * 3) / 4)
+                .max(1)
+                .min(logical_cores)
+        } else {
+            half_threads
+        };
+
         let advisory = if let Some(explicit) = cfg.max_cpu_threads {
             let lock_tag = if cfg.allow_full_cpu_override {
                 "Locked"
             } else {
                 "Chosen"
             };
-            format!("[{mode_tag}] {lock_tag}: {explicit}/{logical_cores} threads")
+            format!("[Model: {mode_tag} | App CPU {lock_tag}: {explicit}/{logical_cores} threads]")
         } else if memory_pressure && !cfg.allow_full_cpu_override {
-            format!("[{mode_tag}] RAM tight ({available_ram_mb} MB free) — throttled to 1 thread")
-        } else if cpu_pressure {
-            format!("[{mode_tag}] CPU busy ({cpu_usage_pct:.0}%) — throttled to {safe_worker_threads}/{logical_cores} threads")
-        } else if cfg.allow_burst && cpu_usage_pct < 60.0 {
-            format!("[{mode_tag}] {safe_worker_threads}/{logical_cores} base (up to {burst_max} burst)")
+            format!("[Model: {mode_tag} | RAM tight ({available_ram_mb} MB free) — throttled to 1 thread]")
         } else {
-            format!("[{mode_tag}] {safe_worker_threads}/{logical_cores} threads (50% cap)")
+            format!("[Model: {mode_tag} | App CPU: {pipeline_threads}/{logical_cores} threads]")
         };
-
         let snap = ResourceSnapshot {
             cpu_usage_pct,
             logical_cores,
@@ -244,11 +255,11 @@ impl ResourceMonitor {
             cpu_pressure,
             advisory,
         };
+        
         inner.last_sample = Some((Instant::now(), snap.clone()));
         snap
     }
-
-   pub fn adaptive_worker_threads(&self, allow_burst: bool) -> usize {
+pub fn adaptive_worker_threads(&self, allow_burst: bool) -> usize {
         let cfg = self.get_settings();
         let snap = self.sample();
         if cfg.max_cpu_threads.is_some() {
@@ -257,12 +268,55 @@ impl ResourceMonitor {
         if snap.memory_pressure && !cfg.allow_full_cpu_override {
             return 1;
         }
-        if !allow_burst || !cfg.allow_burst || snap.cpu_usage_pct >= 60.0 {
+        if cfg.allow_full_cpu_override {
+            return snap.logical_cores;
+        }
+        if !allow_burst || !cfg.allow_burst {
             return snap.safe_worker_threads;
         }
-        ((snap.logical_cores * 3) / 4)
+        snap.logical_cores
+            .saturating_sub(2)
+            .max((snap.logical_cores * 3) / 4)
             .max(snap.safe_worker_threads)
             .min(snap.logical_cores)
+    }
+
+    /// CPU thread budget for data processing, ingestion, and AST work (always CPU-bound).
+    pub fn pipeline_worker_threads(&self) -> usize {
+        let cfg = self.get_settings();
+        let snap = self.sample();
+        if let Some(explicit) = cfg.max_cpu_threads {
+            if cfg.ram_guard_enabled && !cfg.allow_full_cpu_override && snap.available_ram_mb < 384 {
+                return 1;
+            }
+            return explicit.clamp(1, snap.logical_cores);
+        }
+        if snap.memory_pressure && !cfg.allow_full_cpu_override {
+            return 1;
+        }
+        if cfg.allow_full_cpu_override {
+            return snap.logical_cores;
+        }
+        if cfg.allow_burst {
+            snap.logical_cores
+                .saturating_sub(2)
+                .max((snap.logical_cores * 3) / 4)
+                .max(1)
+                .min(snap.logical_cores)
+        } else {
+            (snap.logical_cores / 2).max(1)
+        }
+    }
+
+    /// CPU thread budget for model execution: lean driver threads when offloaded to GPU,
+    /// full CPU worker budget when running on CPU.
+    pub fn model_worker_threads(&self, use_gpu: bool, gpu_layers: i32) -> usize {
+        let snap = self.sample();
+        if use_gpu && gpu_layers > 0 {
+            snap.physical_cores.clamp(2, 4).min(snap.logical_cores)
+        } else {
+            self.adaptive_worker_threads(true)
+        }
     }
     pub fn wait_for_headroom(
         &self,

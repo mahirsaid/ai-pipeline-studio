@@ -377,8 +377,8 @@ async fn load_and_inspect_model(
 fn apply_windows_glass(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
-        if window_vibrancy::apply_mica(window, Some(true)).is_err() {
-            let _ = window_vibrancy::apply_acrylic(window, Some((18, 22, 30, 160)));
+        if window_vibrancy::apply_acrylic(window, Some((12, 16, 25, 205))).is_err() {
+            let _ = window_vibrancy::apply_mica(window, Some(true));
         }
     }
     #[cfg(not(target_os = "windows"))]

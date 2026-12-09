@@ -376,6 +376,18 @@ impl AppStorage {
         }
         Ok(out)
     }
+    pub fn remove_installed_runtime(&self, runtime_id: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM runtime_registry WHERE runtime_id = ?1",
+            params![runtime_id],
+        )
+        .map_err(|e| AppError::Storage(e.to_string()))?;
+        Ok(())
+    }
 
     fn init_schema(&self) -> Result<()> {
         let conn = self

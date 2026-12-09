@@ -1,7 +1,8 @@
 
 :root {
-  --glass-bg: rgba(22, 27, 38, 0.54);
-  --glass-bg-elevated: rgba(30, 36, 50, 0.66);
+  --glass-bg: rgba(22, 27, 38, 0.72);
+  --glass-bg-elevated: rgba(30, 36, 50, 0.82);
+  
   --glass-border: rgba(255, 255, 255, 0.13);
   --glass-rim: rgba(255, 255, 255, 0.24);
   --text-main: #f4f7fc;
@@ -16,8 +17,19 @@
 }
 
 * { box-sizing: border-box; }
-[hidden] { display: none !important; }
 
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  color: var(--text-main);
+  background:
+    radial-gradient(900px 520px at 12% -8%, rgba(90, 200, 250, 0.09), transparent 60%),
+    radial-gradient(760px 460px at 92% 8%, rgba(120, 140, 255, 0.07), transparent 62%),
+    rgba(11, 15, 24, 0.90);
+  -webkit-font-smoothing: antialiased;
+}
 body {
   margin: 0;
   font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
