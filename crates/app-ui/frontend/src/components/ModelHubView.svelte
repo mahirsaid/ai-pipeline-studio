@@ -1,442 +1,453 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte'
-  import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+  import { onMount, onDestroy } from 'svelte';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import {
     api,
     type HubModelSummary,
-    type HubRepoFile,
+    type HubModelFile,
     type HubDownloadProgress,
-  } from '../lib/tauri'
+  } from '../lib/tauri';
 
   interface Props {
-    onOpenWorkspace?: () => void
-    onError?: (title: string, message: string) => void
+    onOpenWorkspace?: () => void;
+    onError?: (title: string, msg: string) => void;
   }
 
-  let { onOpenWorkspace, onError }: Props = $props()
+  let { onOpenWorkspace, onError }: Props = $props();
 
-  const QUICK_QUERIES = ['gguf', 'qwen2.5 gguf', 'llama 3 gguf', 'mistral gguf', 'deepseek gguf']
+  let source = $state<'all' | 'huggingface' | 'ollama' | 'github'>('all');
+  let formatFilter = $state<'all' | 'gguf' | 'safetensors' | 'onnx'>('gguf');
+  let query = $state('Qwen2.5');
+  let searching = $state(false);
+  let results = $state<HubModelSummary[]>([]);
+  let searchError = $state<string | null>(null);
 
-  let query = $state('gguf')
-  let limit = $state(20)
-  let searching = $state(false)
-  let models = $state<HubModelSummary[]>([])
-  let searchStatus = $state('')
+  let selectedModel = $state<HubModelSummary | null>(null);
+  let files = $state<HubModelFile[]>([]);
+  let loadingFiles = $state(false);
+  let filesError = $state<string | null>(null);
 
-  let selectedRepo = $state<HubModelSummary | null>(null)
-  let loadingFiles = $state(false)
-  let files = $state<HubRepoFile[]>([])
-  let ggufOnly = $state(false)
+  let saveDir = $state('');
+  let activeFilename = $state<string | null>(null);
+  let activeRepoId = $state<string | null>(null);
+  let progress = $state<HubDownloadProgress | null>(null);
+  let downloadStatus = $state<'idle' | 'downloading' | 'done' | 'error'>('idle');
+  let savedPath = $state<string | null>(null);
+  let downloadError = $state<string | null>(null);
 
-  let saveDir = $state('')
-  let downloading = $state(false)
-  let cancelling = $state(false)
-  let activeDownloadFile = $state<string | null>(null)
-  let progress = $state<HubDownloadProgress | null>(null)
-  let lastSavedPath = $state<string | null>(null)
-  let copiedPath = $state(false)
+  let unlistenProgress: UnlistenFn | null = null;
 
-  let unlistenProgress: UnlistenFn | null = null
+  const PRESETS = [
+    { label: 'Qwen2.5 7B', q: 'Qwen2.5-7B-Instruct' },
+    { label: 'Llama 3.2 3B', q: 'Llama-3.2-3B-Instruct' },
+    { label: 'Mistral 7B', q: 'Mistral-7B-Instruct' },
+    { label: 'Phi-3.5 Mini', q: 'Phi-3.5-mini-instruct' },
+    { label: 'DeepSeek R1 Distill', q: 'DeepSeek-R1-Distill-Qwen-7B' },
+  ];
 
-  const visibleFiles = $derived(
-    ggufOnly ? files.filter((f) => f.is_gguf) : files
-  )
-
-  onMount(() => {
-    void listen<HubDownloadProgress>('hub-download-progress', (event) => {
-      progress = event.payload
-      if (event.payload.saved_path) {
-        lastSavedPath = event.payload.saved_path
+  onMount(async () => {
+    unlistenProgress = await listen<HubDownloadProgress>('hub-download-progress', (event) => {
+      const p = event.payload;
+      progress = p;
+      if (activeFilename && p.filename === activeFilename) {
+        downloadStatus = 'downloading';
       }
-    }).then((fn) => {
-      unlistenProgress = fn
-    })
-
-    void handleSearch()
-  })
+    });
+    await runSearch();
+  });
 
   onDestroy(() => {
-    unlistenProgress?.()
-    unlistenProgress = null
-  })
+    unlistenProgress?.();
+  });
 
-  function formatBytes(bytes: number | null | undefined): string {
-    if (bytes == null || bytes <= 0) return '—'
-    const units = ['B', 'KB', 'MB', 'GB', 'TB']
-    let v = bytes
-    let idx = 0
-    while (v >= 1024 && idx < units.length - 1) {
-      v /= 1024
-      idx++
-    }
-    return `${v.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`
-  }
-
-  function formatCount(n: number): string {
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
-    return String(n)
-  }
-
-  async function handleSearch(overrideQuery?: string) {
-    if (overrideQuery !== undefined) {
-      query = overrideQuery
-    }
-    searching = true
-    searchStatus = ''
+  async function runSearch() {
+    searching = true;
+    searchError = null;
     try {
-      const results = await api.searchHubModels(query.trim(), limit)
-      models = results
-      searchStatus = `${results.length} model${results.length === 1 ? '' : 's'} loaded`
-      if (
-        results.length > 0 &&
-        (!selectedRepo || !results.some((m) => m.repo_id === selectedRepo?.repo_id))
-      ) {
-        await selectModel(results[0])
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      searchStatus = `Search failed: ${msg}`
-      onError?.('Hugging Face Search Failed', msg)
+      results = await api.searchHubModels(source, query.trim(), formatFilter);
+    } catch (e) {
+      searchError = e instanceof Error ? e.message : String(e);
     } finally {
-      searching = false
+      searching = false;
     }
+  }
+
+  function filterPreloaded(items: HubModelFile[]): HubModelFile[] {
+    if (formatFilter === 'all') return items;
+    const ext = `.${formatFilter}`;
+    return items.filter((f) => f.filename.toLowerCase().endsWith(ext));
   }
 
   async function selectModel(model: HubModelSummary) {
-    selectedRepo = model
-    loadingFiles = true
-    files = []
+    selectedModel = model;
+    files = [];
+    filesError = null;
+
+    if (model.source === 'github' && model.preloaded_files.length > 0) {
+      files = filterPreloaded(model.preloaded_files);
+      return;
+    }
+
+    loadingFiles = true;
     try {
-      files = await api.getHubModelFiles(model.repo_id)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      onError?.('Failed to Load Repo Files', msg)
+      const fetched = await api.getHubModelFiles(
+        model.source,
+        model.id,
+        formatFilter === 'all' ? null : formatFilter
+      );
+      files = fetched.length > 0 ? fetched : filterPreloaded(model.preloaded_files);
+    } catch (e) {
+      filesError = e instanceof Error ? e.message : String(e);
     } finally {
-      loadingFiles = false
+      loadingFiles = false;
     }
   }
 
-  async function handleBrowseSaveDir() {
-    try {
-      const picked = await api.pickDataFolder()
-      if (picked) saveDir = picked
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      onError?.('Folder Picker Error', msg)
-    }
+  async function pickSaveFolder() {
+    const picked = await api.pickDataFolder();
+    if (picked) saveDir = picked;
   }
 
-  async function handleDownload(file: HubRepoFile) {
-    if (!selectedRepo || downloading) return
-    downloading = true
-    cancelling = false
-    activeDownloadFile = file.filename
-    lastSavedPath = null
-    copiedPath = false
+  async function startDownload(file: HubModelFile) {
+    activeFilename = file.filename;
+    activeRepoId = file.repo_id;
+    downloadStatus = 'downloading';
+    savedPath = null;
+    downloadError = null;
     progress = {
-      repo_id: selectedRepo.repo_id,
       filename: file.filename,
       downloaded_bytes: 0,
       total_bytes: file.size_bytes,
-      percent: 0,
-      status: 'starting',
-      saved_path: null,
-    }
+      progress_pct: 0,
+    };
 
     try {
-      const saved = await api.downloadHubModelFile(
-        selectedRepo.repo_id,
+      const path = await api.downloadHubModel(
+        file.download_url,
+        file.repo_id,
         file.filename,
         saveDir.trim() || null
-      )
-      lastSavedPath = saved
-      progress = {
-        repo_id: selectedRepo.repo_id,
-        filename: file.filename,
-        downloaded_bytes: file.size_bytes ?? progress?.downloaded_bytes ?? 0,
-        total_bytes: file.size_bytes ?? progress?.total_bytes ?? null,
-        percent: 100,
-        status: 'done',
-        saved_path: saved,
+      );
+      savedPath = path;
+      downloadStatus = 'done';
+      if (progress) {
+        progress = { ...progress, progress_pct: 100 };
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (msg.toLowerCase().includes('cancel')) {
-        progress = progress ? { ...progress, status: 'cancelled' } : null
-      } else {
-        progress = progress ? { ...progress, status: 'error' } : null
-        onError?.('Model Download Failed', msg)
-      }
-    } finally {
-      downloading = false
-      cancelling = false
-      activeDownloadFile = null
+    } catch (e) {
+      downloadStatus = 'error';
+      const msg = e instanceof Error ? e.message : String(e);
+      downloadError = msg;
+      onError?.('Hub Download Error', msg);
     }
   }
 
-  async function handleCancelDownload() {
-    if (!downloading || cancelling) return
-    cancelling = true
+  async function cancelDownload() {
+    if (!activeFilename) return;
     try {
-      await api.cancelHubDownload()
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      onError?.('Cancel Download Failed', msg)
+      await api.cancelHubDownload();
+      downloadStatus = 'idle';
+      activeFilename = null;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      downloadError = msg;
+      onError?.('Hub Cancel Error', msg);
     }
   }
 
-  async function copySavedPath() {
-    if (!lastSavedPath) return
-    try {
-      await navigator.clipboard.writeText(lastSavedPath)
-      copiedPath = true
-      setTimeout(() => (copiedPath = false), 2000)
-    } catch {
-      // Ignore clipboard failures
+  function formatBytes(bytes: number | null | undefined): string {
+    if (bytes == null || bytes <= 0) return '—';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let val = bytes;
+    let i = 0;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i++;
     }
+    return `${val.toFixed(val >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  function formatCount(n: number): string {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return String(n);
   }
 </script>
 
-<div class="flex flex-col gap-4">
-  <section class="glass-card flex flex-col gap-3">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+<div class="space-y-6">
+  <!-- Search & Filters -->
+  <section class="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h3 class="text-base font-semibold text-slate-100">Hugging Face Model Hub</h3>
+        <h2 class="text-base font-semibold text-slate-100">Model Hub Browser</h2>
         <p class="text-xs text-slate-400">
-          Search public repositories, inspect GGUF &amp; weight files, and stream downloads locally.
+          Search Hugging Face, Ollama, and GitHub Releases, inspect VRAM fit, and stream downloads locally.
         </p>
       </div>
-      {#if searchStatus}
-        <span class="badge-info">{searchStatus}</span>
-      {/if}
-    </div>
-
-    <form
-      class="flex flex-wrap items-center gap-2"
-      onsubmit={(e) => {
-        e.preventDefault()
-        void handleSearch()
-      }}
-    >
-      <input
-        type="text"
-        class="input-dark flex-1 min-w-[220px]"
-        placeholder="Search Hugging Face (e.g. qwen2.5 gguf, llama, mistral)..."
-        bind:value={query}
-      />
-      <select class="input-dark w-28" bind:value={limit} aria-label="Result limit">
-        <option value={12}>12 results</option>
-        <option value={20}>20 results</option>
-        <option value={40}>40 results</option>
-      </select>
-      <button type="submit" class="btn-primary" disabled={searching}>
-        {searching ? 'Searching...' : 'Search Hub'}
-      </button>
-    </form>
-
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-wrap items-center gap-1.5">
-        <span class="text-[11px] text-slate-400 mr-1">Quick:</span>
-        {#each QUICK_QUERIES as preset}
+      <div class="flex flex-wrap gap-1.5">
+        {#each PRESETS as preset}
           <button
             type="button"
-            class="pill-tag hover:bg-white/15 cursor-pointer transition"
-            onclick={() => void handleSearch(preset)}
+            onclick={() => {
+              query = preset.q;
+              runSearch();
+            }}
+            class="rounded-md border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-xs text-slate-300 hover:border-sky-500/60 hover:text-sky-200"
           >
-            {preset}
+            {preset.label}
           </button>
         {/each}
       </div>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <input
-          type="text"
-          class="input-dark w-64 text-xs"
-          placeholder="Save folder (optional — defaults to AppData/models)"
-          bind:value={saveDir}
-        />
-        <button type="button" class="btn-secondary text-xs" onclick={handleBrowseSaveDir}>
-          Browse Folder
-        </button>
-      </div>
     </div>
+
+    <form
+      class="mt-4 flex flex-wrap gap-2"
+      onsubmit={(e) => {
+        e.preventDefault();
+        runSearch();
+      }}
+    >
+      <select
+        bind:value={source}
+        onchange={runSearch}
+        aria-label="Model hub source"
+        class="rounded-lg border border-slate-700 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+      >
+        <option value="all">All Sources</option>
+        <option value="huggingface">Hugging Face</option>
+        <option value="ollama">Ollama</option>
+        <option value="github">GitHub</option>
+      </select>
+
+      <select
+        bind:value={formatFilter}
+        onchange={() => {
+          runSearch();
+          if (selectedModel) selectModel(selectedModel);
+        }}
+        aria-label="Model format filter"
+        class="rounded-lg border border-slate-700 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+      >
+        <option value="gguf">GGUF (Chat Ready)</option>
+        <option value="all">All Formats</option>
+        <option value="safetensors">Safetensors</option>
+        <option value="onnx">ONNX</option>
+      </select>
+
+      <input
+        type="text"
+        bind:value={query}
+        placeholder="Search models (e.g. Qwen2.5, Llama-3.2, Mistral)..."
+        class="min-w-[220px] flex-1 rounded-lg border border-slate-700 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+      />
+
+      <button
+        type="submit"
+        disabled={searching}
+        class="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+      >
+        {searching ? 'Searching...' : 'Search'}
+      </button>
+    </form>
+
+    <div class="mt-3 flex flex-wrap items-center gap-2 text-xs">
+      <span class="text-slate-400">Save folder:</span>
+      <input
+        type="text"
+        bind:value={saveDir}
+        placeholder="Default (AppData/models)"
+        class="min-w-[220px] flex-1 rounded-md border border-slate-700/80 bg-slate-950/70 px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+      />
+      <button
+        type="button"
+        onclick={pickSaveFolder}
+        class="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:border-slate-500"
+      >
+        Browse Folder
+      </button>
+      {#if saveDir}
+        <button
+          type="button"
+          onclick={() => (saveDir = '')}
+          class="text-xs text-slate-400 hover:text-slate-200"
+        >
+          Reset
+        </button>
+      {/if}
+    </div>
+
+    {#if searchError}
+      <div class="mt-3 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+        {searchError}
+      </div>
+    {/if}
   </section>
 
-  {#if progress}
-    <section class="glass-card flex flex-col gap-2">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <span class="text-sm font-medium text-slate-100 truncate">
-              {progress.repo_id} / {progress.filename}
-            </span>
+  <!-- Active Download Banner -->
+  {#if downloadStatus !== 'idle'}
+    <section class="rounded-xl border border-slate-700 bg-slate-900/80 p-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2 text-sm font-medium text-slate-100">
+            <span class="truncate">{activeRepoId ? `${activeRepoId} / ` : ''}{activeFilename ?? ''}</span>
             <span
-              class={progress.status === 'done'
-                ? 'badge-ok'
-                : progress.status === 'error'
-                  ? 'badge-err'
-                  : progress.status === 'cancelled'
-                    ? 'badge-warn'
-                    : 'badge-info'}
+              class="rounded px-1.5 py-0.5 text-[10px] uppercase {downloadStatus === 'done'
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : downloadStatus === 'error'
+                  ? 'bg-rose-500/20 text-rose-300'
+                  : 'bg-sky-500/20 text-sky-300'}"
             >
-              {progress.status}
+              {downloadStatus}
             </span>
           </div>
-          <div class="text-xs text-slate-400 mt-0.5">
-            {formatBytes(progress.downloaded_bytes)}
-            {#if progress.total_bytes}
-              / {formatBytes(progress.total_bytes)}
-            {/if}
-            ({progress.percent.toFixed(1)}%)
-          </div>
+          {#if progress}
+            <div class="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                class="h-full bg-sky-500 transition-all"
+                style="width: {Math.min(100, Math.max(0, progress.progress_pct ?? 0))}%"
+              ></div>
+            </div>
+            <div class="mt-1 flex justify-between text-xs text-slate-400">
+              <span>
+                {formatBytes(progress.downloaded_bytes)} / {formatBytes(progress.total_bytes)}
+              </span>
+              <span>{(progress.progress_pct ?? 0).toFixed(1)}%</span>
+            </div>
+          {/if}
+          {#if savedPath}
+            <p class="mt-1.5 truncate text-xs text-emerald-300">Saved to: {savedPath}</p>
+          {/if}
+          {#if downloadError}
+            <p class="mt-1.5 text-xs text-rose-300">{downloadError}</p>
+          {/if}
         </div>
 
-        <div class="flex items-center gap-2 shrink-0">
-          {#if downloading}
+        <div class="flex items-center gap-2">
+          {#if downloadStatus === 'downloading'}
             <button
               type="button"
-              class="btn-danger text-xs"
-              disabled={cancelling}
-              onclick={handleCancelDownload}
+              onclick={cancelDownload}
+              class="rounded-lg border border-rose-500/50 bg-rose-950/50 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/60"
             >
-              {cancelling ? 'Cancelling...' : 'Cancel Download'}
+              Cancel
             </button>
           {/if}
-          {#if lastSavedPath && !downloading}
-            <button type="button" class="btn-secondary text-xs" onclick={copySavedPath}>
-              {copiedPath ? 'Copied Path' : 'Copy Path'}
+          {#if downloadStatus === 'done' && savedPath && onOpenWorkspace}
+            <button
+              type="button"
+              onclick={() => onOpenWorkspace?.()}
+              class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+            >
+              Open Workspace →
             </button>
-            {#if onOpenWorkspace}
-              <button type="button" class="btn-primary text-xs" onclick={onOpenWorkspace}>
-                Open Workspace
-              </button>
-            {/if}
           {/if}
         </div>
       </div>
-
-      <div class="h-2 w-full rounded-full bg-white/10 overflow-hidden">
-        <div
-          class="h-full bg-sky-400 transition-all duration-150"
-          style={`width: ${Math.max(0, Math.min(100, progress.percent))}%`}
-        ></div>
-      </div>
-
-      {#if lastSavedPath}
-        <div class="text-[11px] font-mono text-emerald-300/90 break-all">
-          Saved to: {lastSavedPath}
-        </div>
-      {/if}
     </section>
   {/if}
 
-  <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
-    <section class="glass-card xl:col-span-5 flex flex-col gap-3 min-h-[420px]">
-      <div class="flex items-center justify-between">
-        <h4 class="text-sm font-semibold text-slate-100">Repositories</h4>
-        <span class="text-xs text-slate-400">{models.length}</span>
+  <!-- Two-column Results & Files -->
+  <div class="grid gap-5 lg:grid-cols-12">
+    <section class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 lg:col-span-5">
+      <div class="mb-3 flex items-center justify-between">
+        <h3 class="text-sm font-semibold text-slate-200">Repositories ({results.length})</h3>
       </div>
 
-      {#if searching && models.length === 0}
-        <div class="text-sm text-slate-400 py-8 text-center">Searching Hugging Face...</div>
-      {:else if models.length === 0}
-        <div class="text-sm text-slate-400 py-8 text-center">
-          No models found. Try another query.
-        </div>
+      {#if results.length === 0 && !searching}
+        <p class="py-8 text-center text-xs text-slate-500">
+          No repositories matched your query and format filter.
+        </p>
       {:else}
-        <div class="flex flex-col gap-2 max-h-[540px] overflow-y-auto pr-1">
-          {#each models as m (m.repo_id)}
-            {@const isSelected = selectedRepo?.repo_id === m.repo_id}
+        <div class="max-h-[540px] space-y-2 overflow-y-auto pr-1">
+          {#each results as model (`${model.source}:${model.id}`)}
+            {@const isSelected =
+              selectedModel?.source === model.source && selectedModel?.id === model.id}
             <button
               type="button"
-              class={`text-left rounded-xl border p-3 transition cursor-pointer ${
-                isSelected
-                  ? 'border-sky-400/50 bg-sky-400/12'
-                  : 'border-white/10 bg-black/25 hover:bg-white/6'
-              }`}
-              onclick={() => void selectModel(m)}
+              onclick={() => selectModel(model)}
+              class="w-full rounded-lg border p-3 text-left transition {isSelected
+                ? 'border-sky-500 bg-sky-950/30'
+                : 'border-slate-800 bg-slate-950/50 hover:border-slate-700'}"
             >
               <div class="flex items-start justify-between gap-2">
-                <span class="text-sm font-medium text-slate-100 break-all">{m.repo_id}</span>
-                {#if m.pipeline_tag}
-                  <span class="pill-tag shrink-0">{m.pipeline_tag}</span>
-                {/if}
+                <span class="break-all text-sm font-medium text-slate-100">{model.id}</span>
+                <span class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-300">
+                  {model.source}
+                </span>
               </div>
-              <div class="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-slate-400">
-                <span>⬇ {formatCount(m.downloads)}</span>
-                <span>♥ {formatCount(m.likes)}</span>
-                {#if m.private}
-                  <span class="badge-warn">Private</span>
-                {/if}
-              </div>
-              {#if m.tags.length > 0}
-                <div class="mt-2 flex flex-wrap gap-1">
-                  {#each m.tags.slice(0, 4) as tag}
-                    <span class="text-[10px] px-1.5 py-0.5 rounded bg-white/6 text-slate-300 border border-white/10">
-                      {tag}
-                    </span>
-                  {/each}
-                </div>
+              {#if model.summary}
+                <p class="mt-1 line-clamp-2 text-xs text-slate-400">{model.summary}</p>
               {/if}
+              <div class="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+                {#if model.downloads > 0}
+                  <span>↓ {formatCount(model.downloads)}</span>
+                {/if}
+                {#if model.likes > 0}
+                  <span>♥ {formatCount(model.likes)}</span>
+                {/if}
+                {#if model.verified_file_count > 0}
+                  <span class="text-emerald-400">{model.verified_file_count} verified files</span>
+                {/if}
+              </div>
             </button>
           {/each}
         </div>
       {/if}
     </section>
 
-    <section class="glass-card xl:col-span-7 flex flex-col gap-3 min-h-[420px]">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="min-w-0">
-          <h4 class="text-sm font-semibold text-slate-100 truncate">
-            {selectedRepo ? selectedRepo.repo_id : 'Repository Files'}
-          </h4>
-          <p class="text-xs text-slate-400">
-            GGUF and weight files are sorted to the top.
-          </p>
-        </div>
-
-        <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
-          <input type="checkbox" class="accent-sky-400" bind:checked={ggufOnly} />
-          GGUF only
-        </label>
+    <section class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 lg:col-span-7">
+      <div class="mb-3 flex items-center justify-between gap-2">
+        <h3 class="truncate text-sm font-semibold text-slate-200">
+          {selectedModel ? `Files in ${selectedModel.id}` : 'Select a repository to inspect files'}
+        </h3>
       </div>
 
-      {#if !selectedRepo}
-        <div class="text-sm text-slate-400 py-8 text-center">
-          Select a repository on the left to inspect downloadable files.
+      {#if loadingFiles}
+        <p class="py-10 text-center text-xs text-slate-400">Fetching repository files...</p>
+      {:else if filesError}
+        <div class="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+          {filesError}
         </div>
-      {:else if loadingFiles}
-        <div class="text-sm text-slate-400 py-8 text-center">Loading repository file tree...</div>
-      {:else if visibleFiles.length === 0}
-        <div class="text-sm text-slate-400 py-8 text-center">
-          {ggufOnly ? 'No .gguf files found in this repo. Uncheck "GGUF only" to see all files.' : 'No files listed in this repository.'}
-        </div>
+      {:else if !selectedModel}
+        <p class="py-10 text-center text-xs text-slate-500">
+          Pick a model on the left to inspect available weights and VRAM fit.
+        </p>
+      {:else if files.length === 0}
+        <p class="py-10 text-center text-xs text-slate-500">
+          No matching files found for format filter "{formatFilter}".
+        </p>
       {:else}
-        <div class="flex flex-col gap-2 max-h-[540px] overflow-y-auto pr-1">
-          {#each visibleFiles as file (file.filename)}
-            <div class="rounded-xl border border-white/10 bg-black/25 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div class="max-h-[540px] space-y-2 overflow-y-auto pr-1">
+          {#each files as file (`${file.repo_id}:${file.filename}`)}
+            {@const isGguf = file.filename.toLowerCase().endsWith('.gguf')}
+            {@const isDownloadingThis =
+              downloadStatus === 'downloading' && activeFilename === file.filename}
+            <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-xs font-mono text-slate-100 break-all">{file.filename}</span>
-                  {#if file.is_gguf}
-                    <span class="badge-ok">GGUF</span>
-                  {:else if file.is_model_weight}
-                    <span class="badge-info">Weight</span>
+                  <span class="break-all text-sm font-medium text-slate-100">{file.filename}</span>
+                  <span
+                    class="rounded px-1.5 py-0.5 text-[10px] font-medium {isGguf
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-amber-500/20 text-amber-300'}"
+                  >
+                    {isGguf ? 'GGUF · Chat Ready' : 'Inspect Only'}
+                  </span>
+                  {#if file.fit_label}
+                    <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                      {file.fit_label}
+                    </span>
                   {/if}
                 </div>
-                <div class="text-[11px] text-slate-400 mt-0.5">
-                  Size: {formatBytes(file.size_bytes)}
-                </div>
+                <p class="mt-1 text-xs text-slate-400">{formatBytes(file.size_bytes)}</p>
               </div>
 
               <button
                 type="button"
-                class={file.is_gguf ? 'btn-primary text-xs shrink-0' : 'btn-secondary text-xs shrink-0'}
-                disabled={downloading}
-                onclick={() => void handleDownload(file)}
+                disabled={downloadStatus === 'downloading'}
+                onclick={() => startDownload(file)}
+                class="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
               >
-                {activeDownloadFile === file.filename ? 'Downloading...' : 'Download'}
+                {isDownloadingThis ? 'Downloading...' : 'Download'}
               </button>
             </div>
           {/each}

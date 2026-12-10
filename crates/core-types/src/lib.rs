@@ -103,30 +103,24 @@ pub struct ResumableRunInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum ComputeDeviceMode {
+    #[default]
     Auto,
     Cpu,
     Gpu,
 }
 
-impl Default for ComputeDeviceMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum GpuBackendPreference {
+    #[default]
     Auto,
     Cuda,
     Vulkan,
 }
 
-impl Default for GpuBackendPreference {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserResourceSettings {

@@ -706,7 +706,7 @@ where
     let safe_file = sanitize_windows_component(filename)?;
     let folder_hint = repo_id
         .split('/')
-        .last()
+        .next_back()
         .unwrap_or(repo_id)
         .split(':')
         .next()

@@ -190,7 +190,7 @@ impl ResourceMonitor {
         let cpu_pressure = cpu_usage_pct >= 92.0;
 
         let half_threads = (logical_cores / 2).max(1);
-        let burst_max = if cfg.allow_burst {
+        let _burst_max = if cfg.allow_burst {
             ((logical_cores * 3) / 4)
                 .max(half_threads)
                 .min(logical_cores)
@@ -360,6 +360,12 @@ impl ResourceMonitor {
             )));
         }
         Ok(snap)
+    }
+}
+
+impl Default for ResourceMonitor {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

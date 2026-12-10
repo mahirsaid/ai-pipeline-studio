@@ -1,313 +1,315 @@
+
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
-  import { listen } from '@tauri-apps/api/event'
+  import { onMount } from 'svelte';
   import {
     api,
-    type ChatMessage,
     type DeepModelReport,
     type LlamaServerSessionStatus,
     type ModelInferenceSettings,
-  } from '../lib/tauri'
-
-  interface UiChatEntry {
-    role: 'user' | 'assistant' | 'error'
-    content: string
-    meta?: string
-    diagnostic?: string
-  }
+  } from '../lib/tauri';
 
   interface Props {
-    loadedModel: DeepModelReport | null
+    loadedModel: DeepModelReport | null;
   }
 
-  let { loadedModel }: Props = $props()
+  let { loadedModel }: Props = $props();
 
-  let session = $state<LlamaServerSessionStatus | null>(null)
-  let warming = $state(false)
-  let sending = $state(false)
-  let showControls = $state(true)
-  let promptInput = $state('')
-  let entries = $state<UiChatEntry[]>([])
-  let streamingReply = $state('')
-  let inf = $state<ModelInferenceSettings | null>(null)
-  let controlsMsg = $state('')
+  let session = $state<LlamaServerSessionStatus | null>(null);
+  let settings = $state<ModelInferenceSettings | null>(null);
+  let warming = $state(false);
+  let savingSettings = $state(false);
+  let manuallyStopped = $state(false);
+  let showControls = $state(false);
+  let statusError = $state<string | null>(null);
+  let iframeKey = $state(0);
 
-  let threadEl = $state<HTMLDivElement | null>(null)
-  let textareaEl = $state<HTMLTextAreaElement | null>(null)
+  let prevModelPath: string | null = null;
 
-  async function scrollToBottom() {
-    await tick()
-    if (threadEl) {
-      threadEl.scrollTop = threadEl.scrollHeight
-    }
-  }
+  const modelFormat = $derived(loadedModel?.profile.format ?? null);
+  const isGguf = $derived(modelFormat === 'Gguf');
+  const modelPath = $derived(loadedModel?.profile.path ?? null);
 
-  function autoResizeComposer() {
-    if (!textareaEl) return
-    textareaEl.style.height = 'auto'
-    textareaEl.style.height = `${Math.min(240, Math.max(84, textareaEl.scrollHeight))}px`
-  }
-
-  async function warmGpuServer() {
-    warming = true
-    controlsMsg = ''
+  onMount(async () => {
     try {
-      session = await api.startLlamaServerSession()
+      settings = await api.getInferenceSettings();
+    } catch {
+      // non-fatal; user can still use llama-server defaults
+    }
+  });
+
+  $effect(() => {
+    const currentPath = modelPath;
+    const gguf = isGguf;
+    if (currentPath !== prevModelPath) {
+      prevModelPath = currentPath;
+      manuallyStopped = false;
+      statusError = null;
+      if (!currentPath || !gguf) {
+        session = null;
+        return;
+      }
+      void startOrReuseServer();
+    }
+  });
+
+  async function startOrReuseServer() {
+    if (!loadedModel || !isGguf) return;
+    warming = true;
+    manuallyStopped = false;
+    statusError = null;
+    try {
+      session = await api.startLlamaServerSession();
+      iframeKey += 1;
     } catch (e) {
-      entries = [
-        ...entries,
-        { role: 'error', content: `Failed to start llama-server: ${String(e)}` },
-      ]
-      await scrollToBottom()
+      session = null;
+      statusError = e instanceof Error ? e.message : String(e);
     } finally {
-      warming = false
+      warming = false;
     }
   }
 
-  async function stopGpuServer() {
-    await api.stopLlamaServerSession()
-    session = null
-  }
-
-  async function openWebUi() {
-    warming = true
+  async function stopServer() {
+    warming = true;
+    manuallyStopped = true;
+    statusError = null;
     try {
-      session = await api.openLlamaServerWebui()
+      await api.stopLlamaServerSession();
+      session = null;
     } catch (e) {
-      entries = [
-        ...entries,
-        { role: 'error', content: `WebUI error: ${String(e)}` },
-      ]
+      statusError = e instanceof Error ? e.message : String(e);
     } finally {
-      warming = false
+      warming = false;
     }
   }
 
-  async function saveInlineControls() {
-    if (!inf) return
+  async function saveAndApplySettings() {
+    if (!settings) return;
+    savingSettings = true;
+    statusError = null;
     try {
-      inf = await api.saveInferenceSettings(inf)
-      controlsMsg = 'Saved inference controls (GPU/context changes apply on next warm load).'
-    } catch (e) {
-      controlsMsg = `Save error: ${String(e)}`
-    }
-  }
-
-  async function sendMessage() {
-    const text = promptInput.trim()
-    if (!text || sending) return
-
-    promptInput = ''
-    if (textareaEl) textareaEl.style.height = '84px'
-
-    const nextEntries: UiChatEntry[] = [...entries, { role: 'user', content: text }]
-    entries = nextEntries
-    sending = true
-    streamingReply = ''
-    await scrollToBottom()
-
-    const payloadMessages: ChatMessage[] = nextEntries
-      .filter((m) => m.role === 'user' || m.role === 'assistant')
-      .map((m) => ({
-        role: m.role as 'user' | 'assistant',
-        content: m.content,
-      }))
-
-    try {
-      const res = await api.runModelChat(payloadMessages, inf?.max_tokens)
-      const finalText = res.output_text || streamingReply
-      entries = [
-        ...entries,
-        {
-          role: 'assistant',
-          content: finalText,
-          meta: `${res.backend_used} | ${res.elapsed_ms} ms | ${res.threads_used} CPU helper threads`,
-          diagnostic: res.diagnostic ?? undefined,
-        },
-      ]
-      streamingReply = ''
-      if (!session) {
-        try {
-          session = await api.startLlamaServerSession()
-        } catch {
-          // ignore status refresh failure
-        }
+      const normalized: ModelInferenceSettings = {
+        ...settings,
+        prompt_batch_threads: settings.prompt_batch_threads
+          ? Number(settings.prompt_batch_threads)
+          : null,
+      };
+      settings = await api.saveInferenceSettings(normalized);
+      if (isGguf && !manuallyStopped) {
+        await api.stopLlamaServerSession().catch(() => {});
+        await startOrReuseServer();
       }
     } catch (e) {
-      entries = [...entries, { role: 'error', content: String(e) }]
-      streamingReply = ''
+      statusError = e instanceof Error ? e.message : String(e);
     } finally {
-      sending = false
-      await scrollToBottom()
+      savingSettings = false;
     }
   }
-
-  function onComposerKeydown(ev: KeyboardEvent) {
-    if (ev.key === 'Enter' && !ev.shiftKey) {
-      ev.preventDefault()
-      sendMessage()
-    }
-  }
-
-  onMount(() => {
-    api.getInferenceSettings().then((s) => (inf = s)).catch(() => {})
-    const unlisten = listen<string>('model-chat-token', (ev) => {
-      if (!sending) return
-      streamingReply += ev.payload
-      scrollToBottom()
-    })
-    return () => {
-      unlisten.then((fn) => fn())
-    }
-  })
 </script>
 
-<section class="flex h-[calc(100vh-88px)] min-h-[540px] flex-col gap-3">
-  <div class="glass-card flex flex-wrap items-center justify-between gap-2 py-3">
-    <div>
-      <h3 class="text-base font-semibold text-slate-100">
-        Model Chat Studio
-        {#if loadedModel}
-          <span class="ml-2 text-xs font-normal text-sky-300">({loadedModel.profile.model_name})</span>
-        {/if}
-      </h3>
-      <div class="mt-0.5 text-xs text-slate-400">
-        {#if session?.running}
-          <span class="text-emerald-300">● Warm on {session.backend_used}</span>
-          — port {session.port} {session.offload_summary ? `(${session.offload_summary})` : ''}
-        {:else}
-          Idle — daemon auto-warms on first message or click "Warm Up on GPU"
-        {/if}
-      </div>
-    </div>
-
-    <div class="flex flex-wrap items-center gap-2">
-      <button class="btn-good" disabled={warming || !loadedModel} onclick={warmGpuServer}>
-        {warming ? 'Starting...' : 'Warm Up on GPU'}
-      </button>
-      <button class="btn-danger" disabled={!session?.running} onclick={stopGpuServer}>
-        Unload VRAM
-      </button>
-      <button class="btn-secondary" disabled={warming || !loadedModel} onclick={openWebUi}>
-        Open llama.cpp WebUI
-      </button>
-      <button
-        class="btn-secondary"
-        onclick={() => {
-          entries = []
-          streamingReply = ''
-        }}
-      >
-        Clear Chat
-      </button>
-      <button class="btn-secondary" onclick={() => (showControls = !showControls)}>
-        {showControls ? 'Hide Controls' : 'Show Controls'}
-      </button>
-    </div>
-  </div>
-
-  <div class={`grid min-h-0 flex-1 gap-3 ${showControls ? 'grid-cols-1 lg:grid-cols-[1fr_290px]' : 'grid-cols-1'}`}>
-    <div class="glass-card flex min-h-0 flex-col gap-3">
-      <div
-        bind:this={threadEl}
-        class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-xl border border-white/10 bg-slate-950/55 p-3.5"
-      >
-        {#if entries.length === 0 && !sending}
-          <div class="m-auto max-w-md text-center text-xs leading-relaxed text-slate-400">
-            Load a <code>.gguf</code> model in Workspace, then chat here.
-            <br />
-            The model stays hot on your GPU between messages for fast multi-turn responses.
-          </div>
-        {:else}
-          {#each entries as msg}
-            <div
-              class={`flex max-w-[90%] flex-col gap-1 ${
-                msg.role === 'user' ? 'self-end' : 'self-start'
-              }`}
+<div class="flex h-[calc(100vh-110px)] min-h-[620px] flex-col gap-3">
+  <!-- Compact Top Control Bar -->
+  <section class="rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="text-sm font-semibold text-slate-100">Model Chat Studio (llama.cpp WebUI)</h2>
+          {#if loadedModel}
+            <span class="rounded bg-slate-800 px-2 py-0.5 text-xs text-sky-300">
+              {loadedModel.profile.model_name}
+            </span>
+            <span
+              class="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase {isGguf
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'bg-amber-500/20 text-amber-300'}"
             >
-              <div
-                class={`whitespace-pre-wrap break-words rounded-2xl border px-3.5 py-2.5 text-sm leading-relaxed ${
-                  msg.role === 'user'
-                    ? 'border-sky-400/40 bg-sky-400/18 text-slate-100'
-                    : msg.role === 'error'
-                      ? 'border-rose-400/45 bg-rose-400/15 text-rose-200'
-                      : 'border-white/12 bg-white/6 text-slate-100'
-                }`}
-              >
-                {msg.content}
-              </div>
-              {#if msg.meta}
-                <div class="px-1 text-[11px] text-slate-400">{msg.meta}</div>
-              {/if}
-              {#if msg.diagnostic}
-                <div class="px-1 text-[11px] text-amber-300">{msg.diagnostic}</div>
-              {/if}
-            </div>
-          {/each}
-
-          {#if sending}
-            <div class="flex max-w-[90%] flex-col gap-1 self-start">
-              <div class="whitespace-pre-wrap break-words rounded-2xl border border-sky-400/30 bg-white/6 px-3.5 py-2.5 text-sm leading-relaxed text-slate-100">
-                {streamingReply || 'Thinking...'}
-              </div>
-            </div>
+              {loadedModel.profile.format}
+            </span>
           {/if}
+        </div>
+
+        {#if session?.running}
+          <p class="mt-1 truncate text-xs text-slate-400">
+            {session.backend_used} · {session.gpu_layers} GPU layers · {session.threads_used} threads
+            {#if session.selected_device}
+              · {session.selected_device}
+            {/if}
+            {#if session.offload_summary}
+              · {session.offload_summary}
+            {/if}
+          </p>
+        {:else if loadedModel && isGguf}
+          <p class="mt-1 text-xs text-slate-400">
+            {warming ? 'Starting warm llama-server daemon...' : 'Server stopped (VRAM unloaded).'}
+          </p>
         {/if}
       </div>
 
-      <div class="flex items-end gap-2">
-        <textarea
-          bind:this={textareaEl}
-          bind:value={promptInput}
-          oninput={autoResizeComposer}
-          onkeydown={onComposerKeydown}
-          placeholder="Ask your loaded GGUF model... (Enter to send, Shift+Enter for newline)"
-          class="input-glass min-h-[84px] max-h-[240px] flex-1 resize-y font-sans text-sm leading-relaxed"
-        ></textarea>
+      <div class="flex flex-wrap items-center gap-2">
+        {#if settings}
+          <button
+            type="button"
+            onclick={() => (showControls = !showControls)}
+            class="btn-secondary text-xs"
+          >
+            {showControls ? 'Hide Hardware Controls' : 'Hardware Controls'}
+          </button>
+        {/if}
+
         <button
-          class="btn-primary h-[44px] px-5"
-          disabled={sending || !loadedModel}
-          onclick={sendMessage}
+          type="button"
+          class="btn-good text-xs"
+          disabled={warming || !loadedModel || !isGguf}
+          onclick={startOrReuseServer}
         >
-          {sending ? 'Streaming...' : 'Send'}
+          {warming ? 'Starting...' : session?.running ? 'Restart Server' : 'Start Server'}
         </button>
+
+        {#if session?.running}
+          <button
+            type="button"
+            class="btn-secondary text-xs"
+            disabled={warming}
+            onclick={stopServer}
+          >
+            Unload VRAM
+          </button>
+          <button
+            type="button"
+            class="btn-secondary text-xs"
+            onclick={() => (iframeKey += 1)}
+          >
+            Reload UI
+          </button>
+        {/if}
       </div>
     </div>
 
-    {#if showControls}
-      <aside class="glass-card flex flex-col gap-2.5 overflow-y-auto text-xs">
-        <h4 class="text-sm font-semibold text-sky-300">Adaptive Model Controls</h4>
-        {#if inf}
-          <label class="flex flex-col gap-1 text-slate-300">
-            Temperature ({inf.temperature.toFixed(2)})
-            <input type="range" bind:value={inf.temperature} min="0" max="2" step="0.05" />
-          </label>
-          <label class="flex flex-col gap-1 text-slate-300">
-            Max Tokens (-n)
-            <input type="number" bind:value={inf.max_tokens} min="16" max="8192" step="32" class="input-glass" />
-          </label>
-          <label class="flex flex-col gap-1 text-slate-300">
-            Context Size (-c)
-            <input type="number" bind:value={inf.context_size} min="512" max="131072" step="512" class="input-glass" />
-          </label>
-          <label class="flex flex-col gap-1 text-slate-300">
-            GPU Layers (-ngl)
-            <input type="number" bind:value={inf.gpu_layers} min="0" max="999" class="input-glass" />
-          </label>
-          <label class="flex flex-col gap-1 text-slate-300">
-            System Prompt
-            <textarea bind:value={inf.system_prompt} rows="4" class="input-glass resize-y font-sans" placeholder="Optional system instruction..."></textarea>
-          </label>
-          <button class="btn-primary mt-1 py-2 text-xs" onclick={saveInlineControls}>
-            Apply Controls
-          </button>
-          {#if controlsMsg}
-            <div class="text-[11px] text-emerald-300">{controlsMsg}</div>
-          {/if}
-        {:else}
-          <div class="text-slate-400">Loading inference settings...</div>
-        {/if}
-      </aside>
+    {#if session?.diagnostic}
+      <p class="mt-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-xs text-amber-200">
+        {session.diagnostic}
+      </p>
     {/if}
-  </div>
-</section>
+
+    {#if statusError}
+      <p class="mt-2 rounded border border-rose-500/40 bg-rose-950/40 px-2.5 py-1.5 text-xs text-rose-200">
+        {statusError}
+      </p>
+    {/if}
+
+    {#if showControls && settings}
+      <div class="mt-3 grid gap-3 border-t border-slate-800 pt-3 sm:grid-cols-3 lg:grid-cols-6">
+        <label class="text-xs text-slate-300">
+          Context (-c)
+          <input
+            type="number"
+            min="512"
+            step="512"
+            bind:value={settings.context_size}
+            class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+          />
+        </label>
+
+        <label class="text-xs text-slate-300">
+          GPU Layers (-ngl)
+          <input
+            type="number"
+            min="-1"
+            bind:value={settings.gpu_layers}
+            class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+          />
+        </label>
+
+        <label class="text-xs text-slate-300">
+          Batch Size
+          <input
+            type="number"
+            min="64"
+            step="64"
+            bind:value={settings.batch_size}
+            class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+          />
+        </label>
+
+        <label class="text-xs text-slate-300">
+          KV Cache K
+          <input
+            type="text"
+            bind:value={settings.cache_type_k}
+            class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+          />
+        </label>
+
+        <label class="text-xs text-slate-300">
+          KV Cache V
+          <input
+            type="text"
+            bind:value={settings.cache_type_v}
+            class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+          />
+        </label>
+
+        <div class="flex items-end justify-between gap-2">
+          <label class="flex items-center gap-1.5 text-xs text-slate-300">
+            <input type="checkbox" bind:checked={settings.memory_fit} />
+            Memory Fit
+          </label>
+          <button
+            type="button"
+            disabled={savingSettings}
+            onclick={saveAndApplySettings}
+            class="rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+          >
+            {savingSettings ? 'Applying...' : 'Apply'}
+          </button>
+        </div>
+      </div>
+    {/if}
+  </section>
+
+  <!-- Main Embedded llama.cpp WebUI Area -->
+  <section class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-950/90">
+    {#if !loadedModel}
+      <div class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+        <p class="text-sm font-medium text-slate-200">No model loaded yet</p>
+        <p class="max-w-md text-xs text-slate-400">
+          Go to the Workspace tab and inspect a <span class="text-emerald-300">.gguf</span> model in Model Loader.
+          The full llama.cpp WebUI will launch and embed right here automatically.
+        </p>
+      </div>
+    {:else if !isGguf}
+      <div class="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <span class="rounded-full bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-300">
+          {loadedModel.profile.format} Format — Inspect &amp; Ingest Only
+        </span>
+        <p class="max-w-lg text-sm text-slate-200">
+          Interactive chat uses <code class="text-sky-300">llama-server</code>, which currently runs
+          <code class="text-emerald-300">.gguf</code> models.
+        </p>
+        <p class="max-w-lg text-xs text-slate-400">
+          Your loaded <code class="text-slate-300">{loadedModel.profile.model_name}</code> file is ready for
+          metadata inspection, Target Graph visualization, and dataset ingestion, or you can download a
+          <code class="text-emerald-300">.gguf</code> model from the Model Hub tab for chat.
+        </p>
+      </div>
+    {:else if warming && !session?.running}
+      <div class="flex flex-1 items-center justify-center p-8 text-xs text-slate-400">
+        Loading {loadedModel.profile.model_name} into llama-server...
+      </div>
+    {:else if session?.running}
+      {#key `${session.base_url}:${iframeKey}`}
+        <iframe
+          title="llama.cpp WebUI"
+          src={session.base_url}
+          class="h-full w-full flex-1 border-0 bg-slate-950"
+          allow="clipboard-read; clipboard-write"
+        ></iframe>
+      {/key}
+    {:else}
+      <div class="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <p class="text-xs text-slate-400">
+          llama-server is currently stopped. Click <strong class="text-slate-200">Start Server</strong> above to launch the embedded llama.cpp WebUI.
+        </p>
+      </div>
+    {/if}
+  </section>
+</div>

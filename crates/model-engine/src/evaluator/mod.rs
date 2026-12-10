@@ -41,15 +41,15 @@ pub fn check_model_integrity(profile: &LoadedModelProfile) -> Result<(bool, usiz
             let slice = &buf[..to_read];
 
             found_nan = match elem_bytes {
-                4 => slice.chunks_exact(4).any(|c| {
+                4 => slice.as_chunks::<4>().0.iter().any(|c| {
                     let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                     !v.is_finite()
                 }),
-                2 if t.dtype == "F16" => slice.chunks_exact(2).any(|c| {
+                2 if t.dtype == "F16" => slice.as_chunks::<2>().0.iter().any(|c| {
                     let bits = u16::from_le_bytes([c[0], c[1]]);
                     (bits & 0x7C00) == 0x7C00 // IEEE-754 F16 NaN or Inf
                 }),
-                2 => slice.chunks_exact(2).any(|c| {
+                2 => slice.as_chunks::<2>().0.iter().any(|c| {
                     let bits = u16::from_le_bytes([c[0], c[1]]);
                     (bits & 0x7F80) == 0x7F80 // BF16 NaN or Inf
                 }),

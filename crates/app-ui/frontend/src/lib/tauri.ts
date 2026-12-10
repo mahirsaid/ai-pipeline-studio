@@ -304,13 +304,33 @@ export interface ModelInferenceSettings {
   memory_fit: boolean
   system_prompt: string
 }
+export interface HubModelFile {
+  source: string;
+  repo_id: string;
+  filename: string;
+  download_url: string;
+  size_bytes: number | null;
+  fit_label: string;
+}
+
 export interface HubModelSummary {
-  repo_id: string
-  downloads: number
-  likes: number
-  pipeline_tag: string | null
-  tags: string[]
-  private: boolean
+  source: string;
+  id: string;
+  author: string;
+  downloads: number;
+  likes: number;
+  tags: string[];
+  summary: string;
+  has_verified_models: boolean;
+  verified_file_count: number;
+  preloaded_files: HubModelFile[];
+}
+
+export interface HubDownloadProgress {
+  filename: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  progress_pct: number;
 }
 
 export interface HubRepoFile {
@@ -320,15 +340,7 @@ export interface HubRepoFile {
   is_gguf: boolean
 }
 
-export interface HubDownloadProgress {
-  repo_id: string
-  filename: string
-  downloaded_bytes: number
-  total_bytes: number | null
-  percent: number
-  status: string
-  saved_path: string | null
-}
+
 export const api = {
   getResourceSettings: () => invoke<UserResourceSettings>('get_resource_settings'),
   saveResourceSettings: (settings: UserResourceSettings) =>
@@ -436,16 +448,22 @@ export const api = {
     invoke<unknown[]>('check_runtime_updates', { force }),
   openAppDataFolder: () => invoke<void>('open_app_data_folder'),
 
-  searchHubModels: (query: string, limit?: number | null) =>
-    invoke<HubModelSummary[]>('search_hub_models', { query, limit: limit ?? null }),
-  getHubModelFiles: (repoId: string) =>
-    invoke<HubRepoFile[]>('get_hub_model_files', { repoId }),
-  downloadHubModelFile: (
+  searchHubModels: (source: string, query: string, formatFilter: string) =>
+    invoke<HubModelSummary[]>('search_hub_models', { source, query, formatFilter }),
+  getHubModelFiles: (source: string, repoId: string, formatFilter?: string | null) =>
+    invoke<HubModelFile[]>('get_hub_model_files', {
+      source,
+      repoId,
+      formatFilter: formatFilter ?? null,
+    }),
+  downloadHubModel: (
+    downloadUrl: string,
     repoId: string,
     filename: string,
-    saveDir?: string | null,
+    saveDir?: string | null
   ) =>
-    invoke<string>('download_hub_model_file', {
+    invoke<string>('download_hub_model', {
+      downloadUrl,
       repoId,
       filename,
       saveDir: saveDir ?? null,

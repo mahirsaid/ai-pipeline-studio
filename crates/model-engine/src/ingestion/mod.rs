@@ -86,8 +86,8 @@ pub fn estimate_tokens(text: &str) -> usize {
         return 0;
     }
     let words = text.split_whitespace().count();
-    let by_chars = (chars + 3) / 4;
-    let by_words = (words * 4 + 2) / 3;
+    let by_chars = chars.div_ceil(4);
+    let by_words = (words * 4).div_ceil(3);
     by_chars.max(by_words).max(1)
 }
 

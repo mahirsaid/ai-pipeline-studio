@@ -171,10 +171,10 @@ let errorModalOpen = $state(false)
             pendingGraphStrategy = null
           }}
         />
-      {:else if activeTab === 'hub'}
+    {:else if activeTab === 'hub'}
       <ModelHubView
         onOpenWorkspace={() => (activeTab = 'workspace')}
-        onError={(title, msg) => showErrorModal(title, msg)}
+        onError={(title: string, msg: string) => showErrorModal(title, msg)}
       />
      {:else if activeTab === 'settings'}
         <SettingsRuntimesView

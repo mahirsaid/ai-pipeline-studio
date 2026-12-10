@@ -3,19 +3,13 @@ use async_trait::async_trait;
 use core_types::{DataRecord, PipelineStage, Result};
 use rayon::prelude::*;
 #[derive(Clone)]
+#[derive(Default)]
 pub struct FeedbackProcessor {
     /// If Some(threshold), records >= threshold auto-approve without blocking.
     /// Otherwise they wait in AwaitingFeedback for explicit user sign-off in UI.
     pub auto_approve_threshold: Option<f32>,
 }
 
-impl Default for FeedbackProcessor {
-    fn default() -> Self {
-        Self {
-            auto_approve_threshold: None,
-        }
-    }
-}
 
 impl FeedbackProcessor {
     pub fn process_sync(&self, mut records: Vec<DataRecord>) -> Result<Vec<DataRecord>> {

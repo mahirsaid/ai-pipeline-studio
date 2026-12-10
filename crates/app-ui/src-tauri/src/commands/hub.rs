@@ -77,9 +77,17 @@ pub async fn download_hub_model(
     download_url: String,
     repo_id: String,
     filename: String,
+    save_dir: Option<String>,
 ) -> Result<String, String> {
     state.cancel_hub_download.store(false, Ordering::Relaxed);
-    let models_dir = state.data_dir.join("models");
+    let models_dir = match save_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => std::path::PathBuf::from(custom),
+        None => state.data_dir.join("models"),
+    };
     let app_handle = app.clone();
 
     let saved_path = download_model_file(
