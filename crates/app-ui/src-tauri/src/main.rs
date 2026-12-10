@@ -7,6 +7,7 @@ mod state;
 use core_types::{
     AppError, ModelInferenceSettings, ResourceSnapshot, ResumableRunInfo, UserResourceSettings,
 };
+
 use model_engine::hardware::{global_monitor, match_model_fit, profile_system, SystemCapability};
 use model_engine::loader::{deep_inspect_model_controlled, DeepModelReport};
 use model_engine::runtime_mgr::RuntimeManager;
@@ -90,7 +91,7 @@ async fn resume_data_pipeline(
     let control = PipelineControl {
         cancel: state.cancel_pipeline.clone(),
         sample_resources: Arc::new(|| global_monitor().sample()),
-        resolve_threads: Arc::new(|burst| global_monitor().adaptive_worker_threads(burst)),
+        resolve_threads: Arc::new(|_| global_monitor().pipeline_worker_threads()),
     };
     let pipeline = ProcessingPipeline::default();
     pipeline
@@ -329,7 +330,7 @@ async fn run_data_pipeline(
     let control = PipelineControl {
         cancel: state.cancel_pipeline.clone(),
         sample_resources: Arc::new(|| global_monitor().sample()),
-        resolve_threads: Arc::new(|burst| global_monitor().adaptive_worker_threads(burst)),
+        resolve_threads: Arc::new(|_| global_monitor().pipeline_worker_threads()),
     };
     let pipeline = ProcessingPipeline::default();
     let result = pipeline
@@ -369,8 +370,9 @@ async fn load_and_inspect_model(
     .await
     .map_err(|e| format!("Task join error: {e}"))?
     .map_err(|e| e.to_string())?;
-
+*state.llama_server.lock().await = None;
     *state.loaded_model.lock().await = Some(report.profile.clone());
+    
     Ok(report)
 }
 
@@ -415,6 +417,7 @@ fn main() {
                 storage,
                 runtime_mgr,
                 loaded_model: Arc::new(Mutex::new(None)),
+                llama_server: Arc::new(Mutex::new(None)),
                 boot_updates: Arc::new(Mutex::new(Vec::new())),
                 cancel_pipeline: Arc::new(AtomicBool::new(false)),
                 cancel_model_scan: Arc::new(AtomicBool::new(false)),
@@ -458,15 +461,19 @@ fn main() {
             commands::ingestion::run_model_ingestion,
             commands::evaluation::check_loaded_model_health,
             commands::evaluation::run_model_evaluation,
-            commands::runtimes::check_runtime_updates,
-            commands::runtimes::get_recommended_runtimes,
-            commands::runtimes::install_runtime_asset,
             commands::catalog::create_data_card,
             commands::catalog::list_data_cards,
             commands::catalog::delete_data_card,
+            commands::runtimes::check_runtime_updates,
+            commands::runtimes::get_recommended_runtimes,
+            commands::runtimes::install_runtime_asset,
             commands::runtimes::get_active_runtime_status,
             commands::runtimes::unpack_saved_runtimes,
             commands::runtimes::run_model_prompt,
+            commands::runtimes::run_model_chat,
+            commands::runtimes::start_llama_server_session,
+            commands::runtimes::stop_llama_server_session,
+            commands::runtimes::open_llama_server_webui,
             commands::hub::search_hub_models,
             commands::graph::pick_code_path,
             commands::graph::analyze_code_graph,
@@ -482,6 +489,15 @@ fn main() {
             commands::settings::get_inference_settings,
             commands::settings::save_inference_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+       .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    if let Ok(mut guard) = st.llama_server.try_lock() {
+                        *guard = None;
+                    }
+                }
+            }
+        });
 }

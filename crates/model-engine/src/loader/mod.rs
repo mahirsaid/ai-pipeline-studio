@@ -190,7 +190,7 @@ where
     });
 
     let res_snap = crate::hardware::global_monitor().sample();
-let worker_threads = crate::hardware::global_monitor().adaptive_worker_threads(true);
+    let worker_threads = crate::hardware::global_monitor().adaptive_worker_threads(true);
 
     on_progress(InspectStageProgress {
         step_index: 3,
@@ -290,9 +290,9 @@ where
         let handle = s.spawn(move || {
             let tx_owned = tx_sync;
             pool_ref.install(|| {
-               tensor_names_ref
-    .par_iter()
-    .with_max_len(1)
+                tensor_names_ref
+                    .par_iter()
+                    .with_max_len(1)
                     .map_init(
                         || File::open(path).map(BufReader::new),
                         |reader_res, name| {
@@ -439,13 +439,13 @@ where
     } else {
         None
     };
-    
+
     let active_pool = pass2_pool.as_ref().unwrap_or(&pool);
 
     let outlier_results: Vec<Result<u64>> = active_pool.install(|| {
-       tensor_names
-    .par_iter()
-    .with_max_len(1)
+        tensor_names
+            .par_iter()
+            .with_max_len(1)
             .map_init(
                 || File::open(path).map(BufReader::new),
                 |reader_res, name| {

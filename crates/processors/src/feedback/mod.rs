@@ -1,7 +1,7 @@
 use crate::DataProcessor;
 use async_trait::async_trait;
 use core_types::{DataRecord, PipelineStage, Result};
-use rayon::prelude::*; 
+use rayon::prelude::*;
 #[derive(Clone)]
 pub struct FeedbackProcessor {
     /// If Some(threshold), records >= threshold auto-approve without blocking.

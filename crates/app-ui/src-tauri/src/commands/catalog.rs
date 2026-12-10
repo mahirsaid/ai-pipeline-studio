@@ -31,10 +31,7 @@ pub async fn list_data_cards(state: State<'_, AppState>) -> Result<Vec<DataCard>
 }
 
 #[tauri::command]
-pub async fn delete_data_card(
-    state: State<'_, AppState>,
-    card_id: String,
-) -> Result<bool, String> {
+pub async fn delete_data_card(state: State<'_, AppState>, card_id: String) -> Result<bool, String> {
     state
         .storage
         .delete_data_card(&card_id)

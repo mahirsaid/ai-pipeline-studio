@@ -340,7 +340,7 @@ impl IndexedProcessor {
                     })?;
 
                 let headers = rdr.headers().ok().cloned();
-                
+
                 let mut batch = Vec::with_capacity(self.batch_size);
 
                 for (idx, rec) in rdr.records().enumerate() {
@@ -438,8 +438,8 @@ impl IndexedProcessor {
                 reject_binary_file(path)?;
                 let file = File::open(path)?;
                 let reader = BufReader::with_capacity(256 * 1024, file);
-                let root: serde_json::Value = serde_json::from_reader(BufReader::with_capacity(256 * 1024, file))
-                    .map_err(|e| AppError::Processor {
+                let root: serde_json::Value =
+                    serde_json::from_reader(reader).map_err(|e| AppError::Processor {
                         stage: "indexed",
                         message: format!("Invalid JSON file: {e}"),
                     })?;
@@ -531,7 +531,7 @@ impl IndexedProcessor {
                 flush_batch(&mut batch, store, &mut total, &mut on_batch)?;
             }
 
-           IndexSource::Directory(dir) => {
+            IndexSource::Directory(dir) => {
                 let mut files = Vec::new();
                 collect_dir_files(dir, cancel, &mut files)?;
                 for path_chunk in files.chunks(self.batch_size) {
@@ -589,7 +589,6 @@ fn collect_dir_files(dir: &Path, cancel: &AtomicBool, out: &mut Vec<PathBuf>) ->
     }
     Ok(())
 }
-
 
 fn cell_to_string(cell: &Data) -> String {
     match cell {

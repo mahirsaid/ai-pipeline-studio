@@ -5,8 +5,8 @@ use core_types::{
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use sysinfo::System;
 use std::time::{Duration, Instant};
+use sysinfo::System;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuInfo {
     pub name: String,
@@ -152,7 +152,7 @@ impl ResourceMonitor {
         next
     }
 
-   pub fn sample(&self) -> ResourceSnapshot {
+    pub fn sample(&self) -> ResourceSnapshot {
         let cfg = self.get_settings();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ts, ref cached)) = inner.last_sample {
@@ -165,7 +165,11 @@ impl ResourceMonitor {
         inner.sys.refresh_cpu_usage();
 
         let logical_cores = inner.sys.cpus().len().max(1);
-        let physical_cores = inner.sys.physical_core_count().unwrap_or(logical_cores).max(1);
+        let physical_cores = inner
+            .sys
+            .physical_core_count()
+            .unwrap_or(logical_cores)
+            .max(1);
         let total_ram_mb = inner.sys.total_memory() / (1024 * 1024);
         let available_ram_mb = inner.sys.available_memory() / (1024 * 1024);
         let used_ram_mb = total_ram_mb.saturating_sub(available_ram_mb);
@@ -214,7 +218,7 @@ impl ResourceMonitor {
             ComputeDeviceMode::Gpu => "GPU",
         };
 
-       let pipeline_threads = if let Some(explicit) = cfg.max_cpu_threads {
+        let pipeline_threads = if let Some(explicit) = cfg.max_cpu_threads {
             explicit.clamp(1, logical_cores)
         } else if memory_pressure && !cfg.allow_full_cpu_override {
             1
@@ -255,11 +259,11 @@ impl ResourceMonitor {
             cpu_pressure,
             advisory,
         };
-        
+
         inner.last_sample = Some((Instant::now(), snap.clone()));
         snap
     }
-pub fn adaptive_worker_threads(&self, allow_burst: bool) -> usize {
+    pub fn adaptive_worker_threads(&self, allow_burst: bool) -> usize {
         let cfg = self.get_settings();
         let snap = self.sample();
         if cfg.max_cpu_threads.is_some() {
@@ -286,7 +290,8 @@ pub fn adaptive_worker_threads(&self, allow_burst: bool) -> usize {
         let cfg = self.get_settings();
         let snap = self.sample();
         if let Some(explicit) = cfg.max_cpu_threads {
-            if cfg.ram_guard_enabled && !cfg.allow_full_cpu_override && snap.available_ram_mb < 384 {
+            if cfg.ram_guard_enabled && !cfg.allow_full_cpu_override && snap.available_ram_mb < 384
+            {
                 return 1;
             }
             return explicit.clamp(1, snap.logical_cores);
@@ -357,7 +362,6 @@ pub fn adaptive_worker_threads(&self, allow_burst: bool) -> usize {
         Ok(snap)
     }
 }
-
 
 pub fn profile_system() -> SystemCapability {
     let sys = System::new_all();

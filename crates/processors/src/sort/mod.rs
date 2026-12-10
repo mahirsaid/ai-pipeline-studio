@@ -27,7 +27,10 @@ impl SortProcessor {
         seen: &mut HashSet<(u64, u64)>,
         records: Vec<DataRecord>,
     ) -> Result<DedupOutcome> {
-        let hashed: Vec<(DataRecord, (u64, u64))> = records.into_par_iter().with_max_len(32).map(|rec| {
+        let hashed: Vec<(DataRecord, (u64, u64))> = records
+            .into_par_iter()
+            .with_max_len(32)
+            .map(|rec| {
                 let text = rec.cleaned_content.as_deref().unwrap_or(&rec.raw_content);
                 let fp = content_fingerprint(text);
                 (rec, fp)

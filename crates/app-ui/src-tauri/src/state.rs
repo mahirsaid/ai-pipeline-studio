@@ -1,5 +1,5 @@
 use model_engine::loader::LoadedModelProfile;
-use model_engine::runtime_mgr::{RuntimeManager, RuntimeReleaseInfo};
+use model_engine::runtime_mgr::{LlamaServerHandle, RuntimeManager, RuntimeReleaseInfo};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -15,4 +15,5 @@ pub(crate) struct AppState {
     pub(crate) cancel_pipeline: Arc<AtomicBool>,
     pub(crate) cancel_model_scan: Arc<AtomicBool>,
     pub(crate) cancel_hub_download: Arc<AtomicBool>,
+    pub(crate) llama_server: Arc<Mutex<Option<LlamaServerHandle>>>,
 }

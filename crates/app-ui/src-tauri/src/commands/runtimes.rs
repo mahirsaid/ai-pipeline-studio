@@ -1,13 +1,20 @@
-use crate::state::AppState;
-use core_types::{ActiveRuntimeStatus, ComputeDeviceMode, GpuBackendPreference, ModelFormat};
-use model_engine::hardware::{global_monitor, has_usable_gpu, profile_system};
-use model_engine::runtime_mgr::{
-    find_llama_executable, probe_llama_devices, run_gguf_with_runtime, RecommendedAsset,
-    RuntimeInferenceOutput, RuntimeManager, RuntimeReleaseAsset, RuntimeReleaseInfo,
+use crate::AppState;
+use core_types::{
+    ActiveRuntimeStatus, ComputeDeviceMode, GpuBackendPreference, ModelFormat,
+    ModelInferenceSettings,
 };
+use model_engine::hardware::{global_monitor, has_usable_gpu, profile_system};
+use model_engine::loader::LoadedModelProfile;
+use model_engine::runtime_mgr::{
+    find_llama_executable, find_llama_server_executable, probe_llama_devices,
+    run_gguf_with_runtime, start_llama_server, stream_chat_completion, ChatMessage,
+    LlamaServerLaunchConfig, RecommendedAsset, RuntimeInferenceOutput, RuntimeManager,
+    RuntimeReleaseAsset, RuntimeReleaseInfo,
+};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
+use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
-use tauri::State;
 fn is_llamacpp_entry(id: &str, path: &str) -> bool {
     let id_lower = id.to_lowercase();
     if id_lower.contains("onnxruntime") || id_lower.contains("cudart-companion") {
@@ -184,7 +191,7 @@ fn select_runtime_for_mode(
                     "GPU".to_string(),
                     Some(p.clone()),
                     true,
-                    format!("Using unpacked GPU runtime: {v}"),
+                    format!("Model → GPU ({v}) | App & Data Pipeline → CPU"),
                 )
             } else if gpu_available {
                 (
@@ -210,7 +217,7 @@ fn select_runtime_for_mode(
                         "GPU (Auto)".to_string(),
                         Some(p.clone()),
                         true,
-                        format!("Auto-selected unpacked GPU runtime: {v}"),
+                        format!("Auto: Model → GPU ({v}) | App & Data Pipeline → CPU"),
                     )
                 } else if let Some((v, p)) = &cpu_entry {
                     (
@@ -307,9 +314,217 @@ pub async fn unpack_saved_runtimes(state: State<'_, AppState>) -> Result<usize, 
     let list = ensure_unpacked_runtimes(&state)?;
     Ok(list.len())
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct LlamaServerSessionStatus {
+    pub running: bool,
+    pub port: u16,
+    pub base_url: String,
+    pub model_name: String,
+    pub backend_used: String,
+    pub gpu_layers: i32,
+    pub threads_used: usize,
+    pub executable: String,
+    pub selected_device: Option<String>,
+    pub offload_summary: Option<String>,
+    pub diagnostic: Option<String>,
+}
+
+async fn ensure_warm_llama_server(
+    state: &AppState,
+    profile: &LoadedModelProfile,
+    inference: &ModelInferenceSettings,
+) -> Result<LlamaServerSessionStatus, String> {
+    if profile.format != ModelFormat::Gguf {
+        return Err("Warm llama-server daemon currently supports .gguf models.".to_string());
+    }
+
+    let settings = global_monitor().get_settings();
+    let gpu_available = has_usable_gpu();
+    let installed = ensure_unpacked_runtimes(state)?;
+    let (_cpu_ver, _gpu_ver, active_path, use_gpu, _backend, _note) = select_runtime_for_mode(
+        &installed,
+        settings.compute_device,
+        settings.gpu_backend,
+        gpu_available,
+    );
+
+    let runtime_path_str = active_path.ok_or_else(|| {
+        "No LlamaCpp runtime installed yet. Go to Settings & Runtimes to install a GPU (CUDA/Vulkan) or CPU build."
+            .to_string()
+    })?;
+    let runtime_path = PathBuf::from(&runtime_path_str);
+    if find_llama_server_executable(&runtime_path).is_none() {
+        return Err(format!(
+            "llama-server.exe not found inside '{}'. Install a full LlamaCpp binary zip in Settings.",
+            runtime_path.display()
+        ));
+    }
+
+    let threads = global_monitor().model_worker_threads(use_gpu, inference.gpu_layers);
+    let batch_threads = inference.prompt_batch_threads.unwrap_or(threads.max(1)).max(1);
+    let requested_gpu_layers = if use_gpu {
+        inference.gpu_layers.clamp(0, 999)
+    } else {
+        0
+    };
+
+    let expected_cfg = LlamaServerLaunchConfig {
+        runtime_path: runtime_path.clone(),
+        model_path: profile.path.clone(),
+        use_gpu,
+        threads: threads.max(1),
+        batch_threads,
+        gpu_device_index: settings.gpu_device_index,
+        context_size: inference.context_size.clamp(512, 131072),
+        batch_size: inference.batch_size.clamp(32, 4096),
+        gpu_layers: requested_gpu_layers,
+        cache_type_k: inference.cache_type_k.clone(),
+        cache_type_v: inference.cache_type_v.clone(),
+        memory_fit: inference.memory_fit,
+    };
+
+    let mut guard = state.llama_server.lock().await;
+    if let Some(handle) = guard.as_mut() {
+        if handle.matches_config(&expected_cfg) {
+            return Ok(LlamaServerSessionStatus {
+                running: true,
+                port: handle.port,
+                base_url: handle.base_url.clone(),
+                model_name: profile.model_name.clone(),
+                backend_used: handle.backend_used.clone(),
+                gpu_layers: handle.config.gpu_layers,
+                threads_used: handle.config.threads,
+                executable: handle.executable.clone(),
+                selected_device: handle.selected_device.clone(),
+                offload_summary: handle.offload_summary.clone(),
+                diagnostic: handle.diagnostic.clone(),
+            });
+        }
+    }
+
+    // Drop old daemon first so VRAM/RAM is released before starting the new one.
+    *guard = None;
+
+    let handle = start_llama_server(
+        &runtime_path,
+        &profile.path,
+        use_gpu,
+        threads,
+        settings.gpu_device_index,
+        inference,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let status = LlamaServerSessionStatus {
+        running: true,
+        port: handle.port,
+        base_url: handle.base_url.clone(),
+        model_name: profile.model_name.clone(),
+        backend_used: handle.backend_used.clone(),
+        gpu_layers: handle.config.gpu_layers,
+        threads_used: handle.config.threads,
+        executable: handle.executable.clone(),
+        selected_device: handle.selected_device.clone(),
+        offload_summary: handle.offload_summary.clone(),
+        diagnostic: handle.diagnostic.clone(),
+    };
+    *guard = Some(handle);
+    Ok(status)
+}
 
 #[tauri::command]
+pub async fn start_llama_server_session(
+    state: State<'_, AppState>,
+) -> Result<LlamaServerSessionStatus, String> {
+    let profile = {
+        let guard = state.loaded_model.lock().await;
+        guard
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "No model loaded. Inspect a .gguf model first.".to_string())?
+    };
+    let inference = global_monitor().get_inference_settings();
+    ensure_warm_llama_server(&state, &profile, &inference).await
+}
+
+#[tauri::command]
+pub async fn stop_llama_server_session(state: State<'_, AppState>) -> Result<(), String> {
+    *state.llama_server.lock().await = None;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_llama_server_webui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LlamaServerSessionStatus, String> {
+    let session = start_llama_server_session(state).await?;
+    if let Some(win) = app.get_webview_window("llama-webui") {
+        let _ = win.set_focus();
+        return Ok(session);
+    }
+    let parsed: tauri::Url = session
+        .base_url
+        .parse()
+        .map_err(|e| format!("Invalid llama-server URL: {e}"))?;
+    WebviewWindowBuilder::new(&app, "llama-webui", WebviewUrl::External(parsed))
+        .title(format!("llama.cpp Studio — {}", session.model_name))
+        .inner_size(1120.0, 780.0)
+        .resizable(true)
+        .focused(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn run_model_chat(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    messages: Vec<ChatMessage>,
+    max_tokens: Option<u32>,
+) -> Result<RuntimeInferenceOutput, String> {
+    if messages.is_empty() {
+        return Err("Enter a prompt to run on the model.".to_string());
+    }
+    let profile = {
+        let guard = state.loaded_model.lock().await;
+        guard
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "No model loaded. Inspect a .gguf model first.".to_string())?
+    };
+
+    let mut inference = global_monitor().get_inference_settings();
+    if let Some(tokens) = max_tokens {
+        inference.max_tokens = tokens.clamp(16, 8192);
+    }
+
+    let session = ensure_warm_llama_server(&state, &profile, &inference).await?;
+    let start = std::time::Instant::now();
+    let app_emit = app.clone();
+    let output_text = stream_chat_completion(&session.base_url, &messages, &inference, |tok| {
+        let _ = app_emit.emit("model-chat-token", tok);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(RuntimeInferenceOutput {
+        backend_used: session.backend_used,
+        gpu_layers: session.gpu_layers,
+        threads_used: session.threads_used,
+        executable: session.executable,
+        output_text,
+        elapsed_ms: start.elapsed().as_millis(),
+        selected_device: session.selected_device,
+        offload_summary: session.offload_summary,
+        diagnostic: session.diagnostic,
+    })
+}
+#[tauri::command]
 pub async fn run_model_prompt(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     prompt: String,
     max_tokens: Option<u32>,
@@ -352,14 +567,43 @@ pub async fn run_model_prompt(
             .to_string()
     })?;
     let runtime_path = PathBuf::from(&runtime_path_str);
+
+    // Prefer warm GPU-resident llama-server daemon if llama-server.exe is present.
+    if find_llama_server_executable(&runtime_path).is_some() {
+        let session = ensure_warm_llama_server(&state, &profile, &inference).await?;
+        let start = std::time::Instant::now();
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: prompt,
+        }];
+        let app_emit = app.clone();
+        let output_text = stream_chat_completion(&session.base_url, &msgs, &inference, |tok| {
+            let _ = app_emit.emit("model-chat-token", tok);
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        return Ok(RuntimeInferenceOutput {
+            backend_used: session.backend_used,
+            gpu_layers: session.gpu_layers,
+            threads_used: session.threads_used,
+            executable: session.executable,
+            output_text,
+            elapsed_ms: start.elapsed().as_millis(),
+            selected_device: session.selected_device,
+            offload_summary: session.offload_summary,
+            diagnostic: session.diagnostic,
+        });
+    }
+
     if find_llama_executable(&runtime_path).is_none() {
         return Err(format!(
-            "No llama-completion.exe or llama-cli.exe found inside '{}'. Install a LlamaCpp binary zip (not just cudart DLLs).",
+            "No llama-server.exe, llama-completion.exe, or llama-cli.exe found inside '{}'.",
             runtime_path.display()
         ));
     }
 
-    let threads = global_monitor().adaptive_worker_threads(true);
+    let threads = global_monitor().model_worker_threads(use_gpu, inference.gpu_layers);
     let model_path = profile.path;
     let gpu_idx = settings.gpu_device_index;
 
@@ -378,7 +622,6 @@ pub async fn run_model_prompt(
     .map_err(|e| format!("Runtime task error: {e}"))?
     .map_err(|e| e.to_string())
 }
-
 #[tauri::command]
 pub async fn check_runtime_updates(
     state: State<'_, AppState>,

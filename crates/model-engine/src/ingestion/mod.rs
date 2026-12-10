@@ -1,11 +1,10 @@
-
 use crate::loader::LoadedModelProfile;
 use core_types::{
     AppError, DataRecord, GraphEdge, GraphNode, PipelineStage, Result, UniversalGraphPayload,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::io::{Write, BufWriter};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IngestionStrategy {
@@ -93,11 +92,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 /// Splits text into overlapping word-boundary chunks sized by approximate token count.
-pub fn chunk_text_by_tokens(
-    text: &str,
-    max_tokens: usize,
-    overlap_tokens: usize,
-) -> Vec<String> {
+pub fn chunk_text_by_tokens(text: &str, max_tokens: usize, overlap_tokens: usize) -> Vec<String> {
     let max_tok = max_tokens.clamp(64, 8192);
     let overlap_tok = overlap_tokens.min(max_tok / 2);
 
@@ -133,15 +128,15 @@ fn split_sft_pair(text: &str, prefix: &str, categories: &[String]) -> (String, S
         let q_part = trimmed[..=q_end].trim();
         let rest = trimmed[q_end + 1..].trim();
         if q_part.len() >= 12 && q_part.len() <= 320 && rest.len() >= 24 {
-            return (
-                q_part.to_string(),
-                String::new(),
-                rest.to_string(),
-            );
+            return (q_part.to_string(), String::new(), rest.to_string());
         }
     }
     let topic = categories.first().map(|s| s.as_str()).unwrap_or("general");
-    let first_clause: String = trimmed.split_whitespace().take(12).collect::<Vec<_>>().join(" ");
+    let first_clause: String = trimmed
+        .split_whitespace()
+        .take(12)
+        .collect::<Vec<_>>()
+        .join(" ");
     let instruction = format!("{prefix} [{topic}]");
     let input = if first_clause.is_empty() {
         String::new()
@@ -156,8 +151,7 @@ fn split_sft_pair(text: &str, prefix: &str, categories: &[String]) -> (String, S
 pub fn crawl_model_target_layers(
     profile: &LoadedModelProfile,
     strategy: IngestionStrategy,
-) 
--> ModelCrawlMap {
+) -> ModelCrawlMap {
     let mut target_layers = Vec::new();
     let mut total_target_params = 0u64;
 
@@ -223,15 +217,21 @@ pub fn build_model_target_graph(
         .collect();
 
     let max_tensor_nodes = 150usize;
-    for (idx, t_name) in crawl.target_layers.iter().take(max_tensor_nodes).enumerate() {
+    for (idx, t_name) in crawl
+        .target_layers
+        .iter()
+        .take(max_tensor_nodes)
+        .enumerate()
+    {
         let lower = t_name.to_lowercase();
-        let (role_id, role_label, role_group) = if lower.contains("attn") || lower.contains("q_proj") || lower.contains("v_proj") {
-            ("role:attention", "Attention Projections (Q/V)", "attention")
-        } else if lower.contains("ffn") || lower.contains("down_proj") {
-            ("role:mlp", "MLP / FFN Down Projections", "mlp")
-        } else {
-            ("role:embedding", "Embeddings", "embedding")
-        };
+        let (role_id, role_label, role_group) =
+            if lower.contains("attn") || lower.contains("q_proj") || lower.contains("v_proj") {
+                ("role:attention", "Attention Projections (Q/V)", "attention")
+            } else if lower.contains("ffn") || lower.contains("down_proj") {
+                ("role:mlp", "MLP / FFN Down Projections", "mlp")
+            } else {
+                ("role:embedding", "Embeddings", "embedding")
+            };
 
         if seen_nodes.insert(role_id.to_string()) {
             nodes.push(GraphNode {
@@ -378,7 +378,7 @@ pub fn ingest_approved_records_with_options(
     }
 
     let crawl_map = crawl_model_target_layers(profile, strategy);
-    
+
     std::fs::create_dir_all(work_dir.as_ref())?;
     let base_name = safe_filename(&profile.model_name);
 
@@ -387,9 +387,7 @@ pub fn ingest_approved_records_with_options(
     let mut microbatches_written = 0usize;
     let mut secondary_artifacts = Vec::new();
 
-    
-
-   let worker_threads = crate::hardware::global_monitor().pipeline_worker_threads();
+    let worker_threads = crate::hardware::global_monitor().pipeline_worker_threads();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(worker_threads)
         .build()
@@ -662,8 +660,7 @@ pub fn ingest_approved_records_with_options(
             });
             std::fs::write(
                 &manifest_path,
-                serde_json::to_vec_pretty(&manifest)
-                    .map_err(|e| AppError::Model(e.to_string()))?,
+                serde_json::to_vec_pretty(&manifest).map_err(|e| AppError::Model(e.to_string()))?,
             )?;
             secondary_artifacts.insert(0, ndjson_path);
             Some(manifest_path)

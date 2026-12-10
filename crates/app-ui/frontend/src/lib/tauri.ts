@@ -304,6 +304,31 @@ export interface ModelInferenceSettings {
   memory_fit: boolean
   system_prompt: string
 }
+export interface HubModelSummary {
+  repo_id: string
+  downloads: number
+  likes: number
+  pipeline_tag: string | null
+  tags: string[]
+  private: boolean
+}
+
+export interface HubRepoFile {
+  filename: string
+  size_bytes: number | null
+  is_model_weight: boolean
+  is_gguf: boolean
+}
+
+export interface HubDownloadProgress {
+  repo_id: string
+  filename: string
+  downloaded_bytes: number
+  total_bytes: number | null
+  percent: number
+  status: string
+  saved_path: string | null
+}
 export const api = {
   getResourceSettings: () => invoke<UserResourceSettings>('get_resource_settings'),
   saveResourceSettings: (settings: UserResourceSettings) =>
@@ -410,4 +435,20 @@ export const api = {
   checkRuntimeUpdates: (force: boolean) =>
     invoke<unknown[]>('check_runtime_updates', { force }),
   openAppDataFolder: () => invoke<void>('open_app_data_folder'),
+
+  searchHubModels: (query: string, limit?: number | null) =>
+    invoke<HubModelSummary[]>('search_hub_models', { query, limit: limit ?? null }),
+  getHubModelFiles: (repoId: string) =>
+    invoke<HubRepoFile[]>('get_hub_model_files', { repoId }),
+  downloadHubModelFile: (
+    repoId: string,
+    filename: string,
+    saveDir?: string | null,
+  ) =>
+    invoke<string>('download_hub_model_file', {
+      repoId,
+      filename,
+      saveDir: saveDir ?? null,
+    }),
+  cancelHubDownload: () => invoke<void>('cancel_hub_download'),
 }

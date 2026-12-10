@@ -102,9 +102,8 @@ pub struct ResumableRunInfo {
     pub remaining_staged: usize,
 }
 
-#[derive(Debug, Clone, Copy,PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComputeDeviceMode {
-
     Auto,
     Cpu,
     Gpu,
@@ -118,7 +117,6 @@ impl Default for ComputeDeviceMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuBackendPreference {
-   
     Auto,
     Cuda,
     Vulkan,

@@ -9,6 +9,8 @@
   import DataCatalogModal from './components/DataCatalogModal.svelte'
   import ModelLoaderCard from './components/ModelLoaderCard.svelte'
   import ModelChatStudio from './components/ModelChatStudio.svelte'
+  import ModelHubView from './components/ModelHubView.svelte'
+  import ErrorModal from './components/ErrorModal.svelte'
   import SettingsRuntimesView from './components/SettingsRuntimesView.svelte'
   import IntelligenceRatingCard from './components/IntelligenceRatingCard.svelte'
   import {
@@ -34,7 +36,17 @@
   let settingsChangedBanner = $state(false)
   let pendingGraphCardId = $state<string | null>(null)
   let pendingGraphStrategy = $state<IngestionStrategy | null>(null)
+let errorModalOpen = $state(false)
+  let errorTitle = $state('Error')
+  let errorMessage = $state('')
+  let errorDetails = $state<string | null>(null)
 
+  function showErrorModal(title: string, err: unknown, details: string | null = null) {
+    errorTitle = title
+    errorMessage = err instanceof Error ? err.message : String(err ?? 'Unknown error')
+    errorDetails = details ?? (err instanceof Error && err.stack ? err.stack : null)
+    errorModalOpen = true
+  }
   async function refreshResources() {
     try {
       resources = await api.getLiveResources()
@@ -74,18 +86,24 @@
     activeTab = 'graph'
   }
 
-  onMount(() => {
+ onMount(() => {
     refreshResources()
+   
     refreshRuntime()
 
-    const timer = setInterval(refreshResources, 1500)
-    const unlistenPromise = listen<unknown[]>('runtime-updates-ready', (ev) => {
-      runtimeBanner = `Boot check: ${ev.payload?.length ?? 0} runtime feed(s) ready.`
-    })
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      showErrorModal('Unexpected Error', event.reason)
+    }
+    window.addEventListener('unhandledrejection', onUnhandledRejection)
+
+    const timer = setInterval(() => {
+      refreshResources()
+      refreshRuntime()
+    }, 3000)
 
     return () => {
       clearInterval(timer)
-      unlistenPromise.then((unlisten) => unlisten())
+      window.removeEventListener('unhandledrejection', onUnhandledRejection)
     }
   })
 </script>
@@ -111,9 +129,11 @@
         {runtimeBanner}
         {activeRuntime}
         {resources}
-        onOpenPopout={() => api.openCapabilityPopout()}
+       onOpenPopout={() =>
+          api.openCapabilityPopout().catch((e) => showErrorModal('Capability Monitor Error', e))}
         onCheckUpdates={handleCheckUpdates}
-        onOpenLocation={() => api.openAppDataFolder()}
+        onOpenLocation={() =>
+          api.openAppDataFolder().catch((e) => showErrorModal('Open Folder Error', e))}
       />
     {/if}
 
@@ -152,9 +172,10 @@
           }}
         />
       {:else if activeTab === 'hub'}
-        <section class="glass-card">
-          <h3 class="text-base font-semibold">Model Hub (Step B6 next)</h3>
-        </section>
+      <ModelHubView
+        onOpenWorkspace={() => (activeTab = 'workspace')}
+        onError={(title, msg) => showErrorModal(title, msg)}
+      />
      {:else if activeTab === 'settings'}
         <SettingsRuntimesView
           logicalCores={resources?.logical_cores ?? 24}
@@ -165,8 +186,9 @@
             refreshRuntime()
             if (loadedModel) settingsChangedBanner = true
           }}
-          onReloadModelRequested={() => (activeTab = 'workspace')}
-        />
+      onReloadModelRequested={() => (activeTab = 'workspace')}
+      />
+      {/if}
     </main>
   </div>
 
@@ -175,5 +197,13 @@
     onClose={() => (catalogOpen = false)}
     onSelectCard={(card) => (selectedCard = card)}
     onOpenGraph={openDatasetGraph}
+  />
+
+  <ErrorModal
+    open={errorModalOpen}
+    title={errorTitle}
+    message={errorMessage}
+    details={errorDetails}
+    onClose={() => (errorModalOpen = false)}
   />
 </div>

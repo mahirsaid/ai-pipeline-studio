@@ -1,4 +1,3 @@
-
 use crate::AppStorage;
 use core_types::{
     AppError, DataCard, DataRecord, FileTypeShare, GraphEdge, GraphNode, PipelineStage, Result,
@@ -130,7 +129,9 @@ impl AppStorage {
             } else {
                 "SELECT id, source_uri, readability_score, is_usable, stage FROM data_records WHERE is_usable = 1"
             };
-            let mut stmt = tx.prepare(sql).map_err(|e| AppError::Storage(e.to_string()))?;
+            let mut stmt = tx
+                .prepare(sql)
+                .map_err(|e| AppError::Storage(e.to_string()))?;
             let mapped = if let Some(rid) = run_id.filter(|s| !s.trim().is_empty()) {
                 stmt.query_map(params![rid], map_card_row)
                     .map_err(|e| AppError::Storage(e.to_string()))?
@@ -201,7 +202,9 @@ impl AppStorage {
 
         {
             let mut ins = tx
-                .prepare("INSERT OR IGNORE INTO data_card_records (card_id, record_id) VALUES (?1, ?2)")
+                .prepare(
+                    "INSERT OR IGNORE INTO data_card_records (card_id, record_id) VALUES (?1, ?2)",
+                )
                 .map_err(|e| AppError::Storage(e.to_string()))?;
             for (rec_id, _, _, _, _) in &rows_data {
                 ins.execute(params![card_id, rec_id])
@@ -510,17 +513,19 @@ impl AppStorage {
             let ext = extract_ext(uri);
             let (ext_label, _) = describe_extension(&ext);
             let ext_node_id = format!("ext:{ext}");
-            nodes_map.entry(ext_node_id.clone()).or_insert_with(|| GraphNode {
-                id: ext_node_id.clone(),
-                label: format!(".{ext} ({ext_label})"),
-                kind: "filetype".to_string(),
-                group: ext.clone(),
-                file_path: None,
-                line: None,
-                weight: 1,
-                has_error: false,
-                detail: format!("File type .{ext} ({ext_label})"),
-            });
+            nodes_map
+                .entry(ext_node_id.clone())
+                .or_insert_with(|| GraphNode {
+                    id: ext_node_id.clone(),
+                    label: format!(".{ext} ({ext_label})"),
+                    kind: "filetype".to_string(),
+                    group: ext.clone(),
+                    file_path: None,
+                    line: None,
+                    weight: 1,
+                    has_error: false,
+                    detail: format!("File type .{ext} ({ext_label})"),
+                });
             add_edge(&root_id, &ext_node_id, "contains_type");
 
             let short_uri = uri
@@ -559,17 +564,19 @@ impl AppStorage {
 
             for cat in cats {
                 let cat_node_id = format!("cat:{cat}");
-                nodes_map.entry(cat_node_id.clone()).or_insert_with(|| GraphNode {
-                    id: cat_node_id.clone(),
-                    label: cat.clone(),
-                    kind: "category".to_string(),
-                    group: "category".to_string(),
-                    file_path: None,
-                    line: None,
-                    weight: 1,
-                    has_error: false,
-                    detail: format!("Category: {cat}"),
-                });
+                nodes_map
+                    .entry(cat_node_id.clone())
+                    .or_insert_with(|| GraphNode {
+                        id: cat_node_id.clone(),
+                        label: cat.clone(),
+                        kind: "category".to_string(),
+                        group: "category".to_string(),
+                        file_path: None,
+                        line: None,
+                        weight: 1,
+                        has_error: false,
+                        detail: format!("Category: {cat}"),
+                    });
                 add_edge(&root_id, &cat_node_id, "has_category");
                 add_edge(&rec_node_id, &cat_node_id, "tagged");
             }

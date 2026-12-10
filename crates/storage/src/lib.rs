@@ -1,5 +1,5 @@
-pub mod feedback_store;
 pub mod data_catalog;
+pub mod feedback_store;
 use core_types::{
     AppError, DataRecord, ModelEvaluation, PipelineStage, Result, ResumableRunInfo, UsabilityReport,
 };
@@ -480,24 +480,26 @@ CREATE TABLE IF NOT EXISTS data_cards (
             "#,
         )
         .map_err(|e| AppError::Storage(e.to_string()))?;
-let has_run_id: bool = {
-         let mut stmt = conn
-             .prepare("PRAGMA table_info(data_records)")
-             .map_err(|e| AppError::Storage(e.to_string()))?;
-         let mut rows = stmt.query([]).map_err(|e| AppError::Storage(e.to_string()))?;
-         let mut found = false;
-         while let Some(row) = rows.next().map_err(|e| AppError::Storage(e.to_string()))? {
-             if row.get::<_, String>(1).unwrap_or_default() == "run_id" {
-                 found = true;
-                 break;
-             }
-         }
-         found
-     };
-     if !has_run_id {
-         conn.execute("ALTER TABLE data_records ADD COLUMN run_id TEXT", [])
-             .map_err(|e| AppError::Storage(e.to_string()))?;
-     }
+        let has_run_id: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(data_records)")
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+            let mut found = false;
+            while let Some(row) = rows.next().map_err(|e| AppError::Storage(e.to_string()))? {
+                if row.get::<_, String>(1).unwrap_or_default() == "run_id" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_run_id {
+            conn.execute("ALTER TABLE data_records ADD COLUMN run_id TEXT", [])
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 

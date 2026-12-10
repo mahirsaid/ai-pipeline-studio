@@ -129,7 +129,7 @@ impl ProcessingPipeline {
         });
 
         let seen_fingerprints = Arc::new(Mutex::new(HashSet::<(u64, u64)>::new()));
-       let mut processed_total = 0usize;
+        let mut processed_total = 0usize;
         let mut batch_num = 0usize;
         let mut pending_commit: Option<tokio::task::JoinHandle<Result<CommitOutcome>>> = None;
 
@@ -246,7 +246,6 @@ impl ProcessingPipeline {
             if let Some(tx) = &progress_tx {
                 let _ = tx.try_send(snap);
             }
-        
         }
 
         match siphon_task.await {
@@ -283,7 +282,7 @@ impl ProcessingPipeline {
     pub async fn resume_controlled(
         &self,
         run_id: &str,
-        
+
         already_processed: usize,
         store: &AppStorage,
         control: &PipelineControl,
@@ -428,7 +427,7 @@ impl ProcessingPipeline {
         })?
     }
 
-   async fn throttle_if_needed(
+    async fn throttle_if_needed(
         &self,
         control: &PipelineControl,
         status_tx: &Option<mpsc::Sender<String>>,

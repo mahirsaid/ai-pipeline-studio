@@ -168,7 +168,6 @@ impl StatsAccumulator {
         };
 
         PipelineStatsSnapshot {
-         
             total_records: self.total_records,
             duplicates_discarded: self.duplicates_discarded,
             usable_count: self.usable_count,

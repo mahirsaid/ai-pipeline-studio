@@ -1,9 +1,9 @@
 pub mod categories;
+pub mod code_graph;
 pub mod feedback;
 pub mod indexed;
 pub mod pipeline;
 pub mod readiness;
-pub mod code_graph;
 pub mod sort;
 pub mod stats;
 pub mod usability;

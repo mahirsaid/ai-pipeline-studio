@@ -1,6 +1,4 @@
-use core_types::{
-    AppError, GraphEdge, GraphNode, GraphRoadblock, Result, UniversalGraphPayload,
-};
+use core_types::{AppError, GraphEdge, GraphNode, GraphRoadblock, Result, UniversalGraphPayload};
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::Direction;
 use std::collections::{HashMap, HashSet};
@@ -110,11 +108,7 @@ fn shorten(text: &str, max_len: usize) -> String {
 }
 
 fn extract_callee_ident(raw: &str) -> String {
-    let clean = raw
-        .split(['(', '<', '['])
-        .next()
-        .unwrap_or(raw)
-        .trim();
+    let clean = raw.split(['(', '<', '[']).next().unwrap_or(raw).trim();
     clean
         .rsplit([':', '.'])
         .next()
@@ -261,10 +255,7 @@ fn walk_cst(
                 relation: "defines".to_string(),
             },
         );
-        defined_symbols
-            .entry(sym_name)
-            .or_default()
-            .push(sym_idx);
+        defined_symbols.entry(sym_name).or_default().push(sym_idx);
         next_scope = sym_idx;
     } else if matches!(
         (lang, kind),
@@ -283,7 +274,10 @@ fn walk_cst(
     } else if matches!(
         (lang, kind),
         (CodeLang::Rust, "use_declaration")
-            | (CodeLang::Python, "import_statement" | "import_from_statement")
+            | (
+                CodeLang::Python,
+                "import_statement" | "import_from_statement"
+            )
     ) {
         let imp = shorten(node_text(node, src), 48);
         if !imp.is_empty() {
@@ -425,19 +419,21 @@ pub fn analyze_code_path(path: &Path, max_files: usize) -> Result<UniversalGraph
         let target_idx = if let Some(targets) = defined_symbols.get(&call.callee_name) {
             Some(targets[0])
         } else if external_nodes.len() < 40 {
-            let ext_idx = *external_nodes.entry(call.callee_name.clone()).or_insert_with(|| {
-                next_id += 1;
-                graph.add_node(AstNodeData {
-                    id: format!("ext_{next_id}"),
-                    label: format!("{}()", call.callee_name),
-                    kind: "external".to_string(),
-                    group: "external".to_string(),
-                    file_path: None,
-                    line: Some(call.line),
-                    has_error: false,
-                    detail: format!("External/unresolved symbol `{}`", call.callee_name),
-                })
-            });
+            let ext_idx = *external_nodes
+                .entry(call.callee_name.clone())
+                .or_insert_with(|| {
+                    next_id += 1;
+                    graph.add_node(AstNodeData {
+                        id: format!("ext_{next_id}"),
+                        label: format!("{}()", call.callee_name),
+                        kind: "external".to_string(),
+                        group: "external".to_string(),
+                        file_path: None,
+                        line: Some(call.line),
+                        has_error: false,
+                        detail: format!("External/unresolved symbol `{}`", call.callee_name),
+                    })
+                });
             Some(ext_idx)
         } else {
             None

@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::BufReader;
+
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use zip::ZipArchive;
 
@@ -155,7 +157,44 @@ fn find_llama_executable_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
     }
     None
 }
+pub fn find_llama_server_executable(root: &Path) -> Option<PathBuf> {
+    if root.is_file() {
+        let name = root.file_name()?.to_string_lossy().to_lowercase();
+        if name == "llama-server.exe" {
+            return Some(root.to_path_buf());
+        }
+        if let Some(parent) = root.parent() {
+            return find_llama_server_in_dir(parent, 1);
+        }
+        return None;
+    }
+    find_llama_server_in_dir(root, 3)
+}
 
+fn find_llama_server_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            if name.eq_ignore_ascii_case("llama-server.exe") {
+                return Some(path);
+            }
+        }
+    }
+    if depth > 0 {
+        for sub in subdirs {
+            if let Some(found) = find_llama_server_in_dir(&sub, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
 fn build_runtime_path_env(exe: &Path, runtime_root: &Path) -> OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(parent) = exe.parent() {
@@ -589,7 +628,393 @@ pub fn run_gguf_with_runtime(
         diagnostic,
     })
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlamaServerLaunchConfig {
+    pub runtime_path: PathBuf,
+    pub model_path: PathBuf,
+    pub use_gpu: bool,
+    pub threads: usize,
+    pub batch_threads: usize,
+    pub gpu_device_index: Option<usize>,
+    pub context_size: u32,
+    pub batch_size: u32,
+    pub gpu_layers: i32,
+    pub cache_type_k: String,
+    pub cache_type_v: String,
+    pub memory_fit: bool,
+}
+
+pub struct LlamaServerHandle {
+    child: Child,
+    pub config: LlamaServerLaunchConfig,
+    pub port: u16,
+    pub base_url: String,
+    pub executable: String,
+    pub backend_used: String,
+    pub selected_device: Option<String>,
+    pub offload_summary: Option<String>,
+    pub diagnostic: Option<String>,
+    stderr_lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for LlamaServerHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl LlamaServerHandle {
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn matches_config(&mut self, next: &LlamaServerLaunchConfig) -> bool {
+        self.config == *next && self.is_alive()
+    }
+
+    pub fn recent_stderr(&self) -> String {
+        self.stderr_lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .join("\n")
+    }
+}
+
+fn pick_free_localhost_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| AppError::Model(format!("Failed to allocate local port: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| AppError::Model(format!("Failed to read local port: {e}")))?
+        .port();
+    Ok(port)
+}
+
+pub async fn start_llama_server(
+    runtime_path: &Path,
+    model_path: &Path,
+    use_gpu: bool,
+    threads: usize,
+    gpu_device_index: Option<usize>,
+    inference: &ModelInferenceSettings,
+) -> Result<LlamaServerHandle> {
+    let exe = find_llama_server_executable(runtime_path).ok_or_else(|| {
+        AppError::Model(format!(
+            "llama-server.exe not found under '{}'. Re-install a LlamaCpp runtime in Settings.",
+            runtime_path.display()
+        ))
+    })?;
+
+    let requested_gpu_layers = if use_gpu {
+        inference.gpu_layers.clamp(0, 999)
+    } else {
+        0
+    };
+
+    let rt_probe_path = runtime_path.to_path_buf();
+    let probe = if use_gpu && requested_gpu_layers > 0 {
+        Some(
+            tokio::task::spawn_blocking(move || probe_llama_devices(&rt_probe_path))
+                .await
+                .map_err(|e| AppError::Model(format!("Device probe failed: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let selected_dev = probe
+        .as_ref()
+        .and_then(|p| select_gpu_device(&p.devices, gpu_device_index))
+        .map(|d| d.id.clone());
+
+    let gen_threads = threads.max(1);
+    let batch_threads = inference.prompt_batch_threads.unwrap_or(gen_threads).max(1);
+    let context_size = inference.context_size.clamp(512, 131072);
+    let batch_size = inference.batch_size.clamp(32, 4096);
+    let port = pick_free_localhost_port()?;
+
+    let config = LlamaServerLaunchConfig {
+        runtime_path: runtime_path.to_path_buf(),
+        model_path: model_path.to_path_buf(),
+        use_gpu,
+        threads: gen_threads,
+        batch_threads,
+        gpu_device_index,
+        context_size,
+        batch_size,
+        gpu_layers: requested_gpu_layers,
+        cache_type_k: inference.cache_type_k.clone(),
+        cache_type_v: inference.cache_type_v.clone(),
+        memory_fit: inference.memory_fit,
+    };
+
+    let mut cmd = std::process::Command::new(&exe);
+    if let Some(exe_dir) = exe.parent() {
+        cmd.current_dir(exe_dir);
+    }
+    cmd.env("PATH", build_runtime_path_env(&exe, runtime_path));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    if use_gpu && requested_gpu_layers > 0 {
+        if let Some(ref dev_id) = selected_dev {
+            cmd.arg("-dev").arg(dev_id);
+        } else if let Some(idx) = gpu_device_index {
+            cmd.env("CUDA_VISIBLE_DEVICES", idx.to_string());
+            cmd.env("GGML_VK_VISIBLE_DEVICES", idx.to_string());
+        }
+    }
+
+    cmd.arg("-m")
+        .arg(model_path)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("-c")
+        .arg(context_size.to_string())
+        .arg("-b")
+        .arg(batch_size.to_string())
+        .arg("-t")
+        .arg(gen_threads.to_string())
+        .arg("-tb")
+        .arg(batch_threads.to_string())
+        .arg("-ngl")
+        .arg(requested_gpu_layers.to_string());
+
+    if inference.cache_type_k != "f16" {
+        cmd.arg("-ctk").arg(&inference.cache_type_k);
+    }
+    if inference.cache_type_v != "f16" {
+        cmd.arg("-ctv").arg(&inference.cache_type_v);
+    }
+    if !inference.memory_fit {
+        cmd.arg("--fit").arg("off");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Model(format!("Failed to spawn '{}': {e}", exe.display())))?;
+
+    let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let sink = Arc::clone(&stderr_lines);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(|r| r.ok()) {
+                let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= 250 {
+                    guard.remove(0);
+                }
+                guard.push(line);
+            }
+        });
+    }
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let health_url = format!("{base_url}/health");
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|e| AppError::Model(e.to_string()))?;
+
+    let mut ready = false;
+    for _ in 0..300 {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| AppError::Model(format!("llama-server wait error: {e}")))?
+        {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let err_log = stderr_lines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .join("\n");
+            return Err(AppError::Model(format!(
+                "llama-server exited early with {status}: {err_log}"
+            )));
+        }
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let err_log = stderr_lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .join("\n");
+        return Err(AppError::Model(format!(
+            "Timed out waiting for llama-server to load model. Log:\n{err_log}"
+        )));
+    }
+
+    let stderr_snapshot = stderr_lines
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .join("\n");
+    let (parsed_offload, logged_device) = parse_offload_stats(&stderr_snapshot);
+    let effective_device = logged_device.or(selected_dev);
+    let offload_summary = parsed_offload.map(|(off, tot)| format!("{off}/{tot} layers"));
+    let mut diagnostic = probe.as_ref().and_then(|p| p.diagnostic.clone());
+
+    let backend_used = if !use_gpu || requested_gpu_layers == 0 {
+        "CPU (-ngl 0)".to_string()
+    } else if let Some((0, tot)) = parsed_offload {
+        if diagnostic.is_none() {
+            diagnostic = Some(format!(
+                "0/{tot} layers were offloaded to GPU; llama-server fell back to CPU."
+            ));
+        }
+        format!("CPU fallback (0/{tot} layers offloaded)")
+    } else if let Some((off, tot)) = parsed_offload {
+        match &effective_device {
+            Some(dev) => format!("GPU [{dev}] ({off}/{tot} layers)"),
+            None => format!("GPU ({off}/{tot} layers)"),
+        }
+    } else if let Some(dev) = &effective_device {
+        format!("GPU [{dev}] (requested -ngl {requested_gpu_layers})")
+    } else {
+        format!("CPU/Unverified (requested -ngl {requested_gpu_layers})")
+    };
+
+    Ok(LlamaServerHandle {
+        child,
+        config,
+        port,
+        base_url,
+        executable: exe.display().to_string(),
+        backend_used,
+        selected_device: effective_device,
+        offload_summary,
+        diagnostic,
+        stderr_lines,
+    })
+}
+
+pub async fn stream_chat_completion<F>(
+    base_url: &str,
+    messages: &[ChatMessage],
+    inference: &ModelInferenceSettings,
+    mut on_token: F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
+    let mut payload_msgs = Vec::with_capacity(messages.len() + 1);
+    if !inference.system_prompt.trim().is_empty() && !messages.iter().any(|m| m.role == "system") {
+        payload_msgs.push(serde_json::json!({
+            "role": "system",
+            "content": inference.system_prompt.trim(),
+        }));
+    }
+    for m in messages {
+        payload_msgs.push(serde_json::json!({
+            "role": m.role,
+            "content": m.content,
+        }));
+    }
+
+    let body = serde_json::json!({
+        "messages": payload_msgs,
+        "stream": true,
+        "max_tokens": inference.max_tokens.clamp(16, 8192),
+        "temperature": inference.temperature,
+        "top_p": inference.top_p,
+        "top_k": inference.top_k,
+        "min_p": inference.min_p,
+        "repeat_penalty": inference.repeat_penalty,
+    });
+
+    let client = Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| AppError::Model(e.to_string()))?;
+
+    let resp = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| AppError::Model(format!("llama-server request error: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(AppError::Model(format!(
+            "llama-server returned {status}: {err_text}"
+        )));
+    }
+
+    let mut resp = resp;
+    let mut line_buf = String::new();
+    let mut full_text = String::new();
+
+    while let Some(bytes) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::Model(format!("Stream read error: {e}")))?
+    {
+        line_buf.push_str(&String::from_utf8_lossy(&bytes));
+
+        while let Some(nl) = line_buf.find('\n') {
+            let line = line_buf[..nl].trim_end_matches('\r').trim().to_string();
+            line_buf.drain(..=nl);
+
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                return Ok(full_text);
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(err_msg) = val
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                {
+                    return Err(AppError::Model(err_msg.to_string()));
+                }
+                if let Some(tok) = val
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(|s| s.as_str())
+                {
+                    if !tok.is_empty() {
+                        full_text.push_str(tok);
+                        on_token(tok);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(full_text)
+}
 impl RuntimeManager {
     /// Ranks upstream Windows runtime builds against the user's actual CPU/GPU hardware.
     pub fn recommend_assets(
