@@ -65,8 +65,9 @@ pub struct DeepModelReport {
     pub profile: LoadedModelProfile,
     pub topology: NeuralTopologyStats,
     pub weights: WeightDistributionStats,
+    #[serde(default)]
+    pub companions: core_types::ModelCompanionStatus,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InspectStageProgress {
     pub step_index: u8, // 1..=4
@@ -238,13 +239,14 @@ where
         progress_pct: 100.0,
     });
 
+   let companions = inspect_companion_files(path, profile.format);
     Ok(DeepModelReport {
         profile,
         topology,
         weights,
+        companions,
     })
 }
-
 #[derive(Default)]
 struct PartialTensorStat {
     count: u64,
@@ -729,4 +731,76 @@ fn inspect_onnx(path: &Path, file_size_bytes: u64) -> Result<LoadedModelProfile>
         file_size_bytes,
         tensors: Vec::new(),
     })
+}
+
+pub fn inspect_companion_files(
+    path: &Path,
+    format: ModelFormat,
+) -> core_types::ModelCompanionStatus {
+    let mut status = core_types::ModelCompanionStatus::default();
+    let Some(parent) = path.parent() else {
+        return status;
+    };
+
+    let config_path = parent.join("config.json");
+    let tokenizer_path = parent.join("tokenizer.json");
+    let tokenizer_cfg_path = parent.join("tokenizer_config.json");
+    let genai_cfg_path = parent.join("genai_config.json");
+    let shard_index_path = parent.join("model.safetensors.index.json");
+
+    status.has_config_json = config_path.is_file();
+    status.has_tokenizer_json = tokenizer_path.is_file();
+    status.has_tokenizer_config_json = tokenizer_cfg_path.is_file();
+    status.has_genai_config_json = genai_cfg_path.is_file();
+    status.sharded_index_present = shard_index_path.is_file();
+
+    if status.has_config_json {
+        if let Ok(meta) = std::fs::metadata(&config_path) {
+            if meta.len() <= 2 * 1024 * 1024 {
+                if let Ok(raw) = std::fs::read_to_string(&config_path) {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let arch = json
+                            .get("architectures")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|v| v.as_str())
+                            .or_else(|| json.get("model_type").and_then(|v| v.as_str()));
+                        if let Some(a) = arch {
+                            status.detected_config_arch = Some(a.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match format {
+        ModelFormat::Gguf => {}
+        ModelFormat::Safetensors => {
+            if !status.has_config_json {
+                status
+                    .missing_requirements
+                    .push("config.json not found in model folder".to_string());
+            }
+            if !status.has_tokenizer_json && !status.has_tokenizer_config_json {
+                status
+                    .missing_requirements
+                    .push("tokenizer.json not found in model folder".to_string());
+            }
+        }
+        ModelFormat::Onnx => {
+            if !status.has_genai_config_json {
+                status
+                    .missing_requirements
+                    .push("genai_config.json not found (standalone tensor ONNX)".to_string());
+            }
+            if !status.has_tokenizer_json {
+                status
+                    .missing_requirements
+                    .push("tokenizer.json not found in model folder".to_string());
+            }
+        }
+    }
+
+    status
 }

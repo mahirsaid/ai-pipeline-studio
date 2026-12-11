@@ -169,19 +169,57 @@ export interface IngestionOptions {
   sft_instruction_prefix: string
 }
 
+export type ChatWindowStyle = 'llama_web_ui' | 'mirrored_chat' | 'onnx_tensor'
+
+export interface ModelCompanionStatus {
+  has_config_json: boolean
+  has_tokenizer_json: boolean
+  has_tokenizer_config_json: boolean
+  has_genai_config_json: boolean
+  sharded_index_present: boolean
+  detected_config_arch: string | null
+  missing_requirements: string[]
+}
+
+export interface ChatCapabilityFlags {
+  supports_streaming: boolean
+  supports_file_upload: boolean
+  supports_system_prompt: boolean
+  supports_sampling_controls: boolean
+  ready_to_execute: boolean
+}
+
+export interface ModelSessionDescriptor {
+  running: boolean
+  format: 'Gguf' | 'Safetensors' | 'Onnx'
+  engine_id: string
+  model_name: string
+  model_path: string
+  default_window: ChatWindowStyle
+  compatible_windows: ChatWindowStyle[]
+  webui_url: string | null
+  capabilities: ChatCapabilityFlags
+  companions: ModelCompanionStatus
+  readiness_note: string | null
+  session_meta: LlamaServerSessionStatus | null
+}
+
 export interface LoadedModelProfile {
   model_name: string
   format: 'Gguf' | 'Safetensors' | 'Onnx'
   architecture: string
   path: string
   tensor_count: number
+  estimated_params?: number
+  file_size_bytes?: number
+  context_length?: number | null
 }
 
 export interface DeepModelReport {
   profile: LoadedModelProfile
+  companions?: ModelCompanionStatus
   [key: string]: unknown
 }
-
 export interface ModelScanProgress {
   step?: number
   percent?: number
@@ -401,8 +439,15 @@ export const api = {
   startLlamaServerSession: () =>
     invoke<LlamaServerSessionStatus>('start_llama_server_session'),
   stopLlamaServerSession: () => invoke<void>('stop_llama_server_session'),
-  openLlamaServerWebui: () =>
+ openLlamaServerWebui: () =>
     invoke<LlamaServerSessionStatus>('open_llama_server_webui'),
+  getModelSessionDescriptor: () =>
+    invoke<ModelSessionDescriptor | null>('get_model_session_descriptor'),
+  startModelSession: () =>
+    invoke<ModelSessionDescriptor>('start_model_session'),
+  stopModelSession: () => invoke<void>('stop_model_session'),
+  runUnifiedChat: (messages: ChatMessage[], maxTokens?: number) =>
+    invoke<RuntimeInferenceOutput>('run_unified_chat', { messages, maxTokens }),
   runModelChat: (messages: ChatMessage[], maxTokens?: number) =>
     invoke<RuntimeInferenceOutput>('run_model_chat', { messages, maxTokens }),
   pickDataFile: () => invoke<string | null>('pick_data_file'),

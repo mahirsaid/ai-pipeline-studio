@@ -149,10 +149,20 @@ struct GhTreeResp {
 fn build_client() -> Result<Client> {
     Client::builder()
         .user_agent("ai-pipeline-studio/0.1")
+        .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| AppError::Model(format!("HTTP client error: {e}")))
 }
 
+fn format_reqwest_err(prefix: &str, err: &reqwest::Error) -> AppError {
+    let mut chain = vec![err.to_string()];
+    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(s) = src {
+        chain.push(s.to_string());
+        src = s.source();
+    }
+    AppError::Model(format!("{prefix}: {}", chain.join(" -> ")))
+}
 fn is_accepted_model_ext(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".gguf") || lower.ends_with(".safetensors") || lower.ends_with(".onnx")
@@ -216,15 +226,14 @@ pub async fn search_huggingface_models(
         params.push(("filter", fmt));
     }
 
-    let resp = client
+   let resp = client
         .get("https://huggingface.co/api/models")
         .query(&params)
         .send()
         .await
-        .map_err(|e| AppError::Model(format!("Hugging Face search error: {e}")))?
+        .map_err(|e| format_reqwest_err("Hugging Face search error", &e))?
         .error_for_status()
         .map_err(|e| AppError::Model(format!("Hugging Face HTTP error: {e}")))?;
-
     let items: Vec<HfModelItem> = resp
         .json()
         .await

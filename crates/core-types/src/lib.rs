@@ -282,3 +282,31 @@ pub struct UniversalGraphPayload {
     pub roadblocks: Vec<GraphRoadblock>,
     pub summary: String,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelCompanionStatus {
+    pub has_config_json: bool,
+    pub has_tokenizer_json: bool,
+    pub has_tokenizer_config_json: bool,
+    pub has_genai_config_json: bool,
+    pub sharded_index_present: bool,
+    pub detected_config_arch: Option<String>,
+    pub missing_requirements: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatWindowStyle {
+    LlamaWebUi,
+    MirroredChat,
+    OnnxTensor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCapabilityFlags {
+    pub supports_streaming: bool,
+    pub supports_file_upload: bool,
+    pub supports_system_prompt: bool,
+    pub supports_sampling_controls: bool,
+    pub ready_to_execute: bool,
+}
