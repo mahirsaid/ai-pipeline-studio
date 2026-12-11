@@ -39,6 +39,9 @@ The application covers the full local AI lifecycle in one loop:
 Running `cargo tauri build --bundles msi,nsis` (from `crates\app-ui`) builds the Svelte 5 frontend, compiles the native Windows application, and packages it into two standard Windows installer formats:
 - **NSIS Setup Installer (`.exe` in `target\release\bundle\nsis\`):** A lightweight, interactive Windows setup launcher—ideal for direct end-user downloads and quick desktop installation.
 - **WiX Windows Installer (`.msi` in `target\release\bundle\msi\`):** A standard Microsoft Installer package suited for Windows Installer management, scripted/silent enterprise rollouts, and clean upgrade/uninstall tracking.
+- **MAKE sure to doewnload the full folder for this project to compile.
+Node is need along with C++ kits for rust to work visual sudio will give you the required tools needed.
+
 
 Both installers deploy the application binaries cleanly while keeping user-created SQLite databases, Data Cards, downloaded models, and unpacked runtimes inside writable per-user AppData storage (`%LOCALAPPDATA%\com.aipipeline.studio\`).
 
