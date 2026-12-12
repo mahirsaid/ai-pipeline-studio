@@ -12,8 +12,12 @@
   interface Props {
     selectedCard: DataCard | null
     loadedModel: DeepModelReport | null
+    inspectedModels?: DeepModelReport[]
     settingsChangedBanner: boolean
     onModelLoaded: (report: DeepModelReport) => void
+    onClearActiveModel?: () => void | Promise<void>
+    onSelectInspectedModel?: (report: DeepModelReport) => void | Promise<void>
+    onRemoveInspectedModel?: (path: string) => void | Promise<void>
     onOpenCatalog: () => void
     onClearCatalog: () => void
     onOpenModelGraph: (strategy: IngestionStrategy) => void
@@ -23,8 +27,12 @@
   let {
     selectedCard,
     loadedModel,
+    inspectedModels = [],
     settingsChangedBanner,
     onModelLoaded,
+    onClearActiveModel,
+    onSelectInspectedModel,
+    onRemoveInspectedModel,
     onOpenCatalog,
     onClearCatalog,
     onOpenModelGraph,
@@ -107,6 +115,23 @@
     }
   }
 
+async function useNewModel() {
+    await onClearActiveModel?.()
+    modelPath = ''
+    scanStep = 0
+    scanPct = 0
+    modelInfo = 'Ready to inspect a new model (previously inspected models remain saved below).'
+  }
+
+  async function activateKeptModel(report: DeepModelReport) {
+    await onSelectInspectedModel?.(report)
+    const p = report.profile
+    modelPath = p.path
+    scanStep = 4
+    scanPct = 100
+    modelInfo = `Active: ${p.model_name} | Format: ${p.format} | Arch: ${p.architecture} | Tensors: ${p.tensor_count}`
+  }
+
   onMount(() => {
     if (loadedModel?.profile?.path) {
       modelPath = loadedModel.profile.path
@@ -114,9 +139,15 @@
       scanPct = 100
     }
     const unlisten = listen<ModelScanProgress>('model-inspect-progress', (ev) => {
-      if (typeof ev.payload.step === 'number') scanStep = ev.payload.step
-      if (typeof ev.payload.percent === 'number') scanPct = ev.payload.percent
-      if (ev.payload.message) modelInfo = ev.payload.message
+      const nextStep = ev.payload.step_index ?? ev.payload.step
+      const nextPct = ev.payload.progress_pct ?? ev.payload.percent
+      const nextMsg =
+        ev.payload.label && ev.payload.detail
+          ? `${ev.payload.label}: ${ev.payload.detail}`
+          : (ev.payload.detail ?? ev.payload.label ?? ev.payload.message)
+      if (typeof nextStep === 'number') scanStep = nextStep
+      if (typeof nextPct === 'number') scanPct = nextPct
+      if (nextMsg) modelInfo = nextMsg
     })
     return () => {
       unlisten.then((fn) => fn())
@@ -125,20 +156,64 @@
 </script>
 
 <section class="glass-card space-y-3">
-  <div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex flex-wrap items-center justify-between gap-2">
     <h3 class="text-base font-semibold text-slate-100">2. Model Loader &amp; Ingestion</h3>
     {#if loadedModel}
-      <button class="btn-primary py-1.5 text-xs" onclick={onOpenChatTab}>
-        Open Model Chat Studio →
-      </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn-secondary py-1.5 text-xs"
+          disabled={scanning}
+          onclick={useNewModel}
+        >
+          Use New Model (Keep Inspected)
+        </button>
+        <button class="btn-primary py-1.5 text-xs" onclick={onOpenChatTab}>
+          {loadedModel.profile.format === 'Gguf'
+            ? 'Open llama.cpp Chat →'
+            : loadedModel.profile.format === 'Onnx'
+              ? 'Open ONNX Prompt Window →'
+              : 'Open Safetensors Chat →'}
+        </button>
+      </div>
     {/if}
   </div>
+
+  {#if inspectedModels.length > 0}
+    <div class="flex flex-wrap items-center gap-1.5 rounded-xl border border-white/10 bg-slate-950/40 px-3 py-2 text-xs">
+      <span class="mr-1 text-slate-400">Inspected Shelf:</span>
+      {#each inspectedModels as item (item.profile.path)}
+        {@const isActive = loadedModel?.profile.path === item.profile.path}
+        <div
+          class="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 {isActive
+            ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+            : 'border-white/10 bg-white/5 text-slate-300'}"
+        >
+          <button
+            type="button"
+            disabled={scanning}
+            onclick={() => activateKeptModel(item)}
+            class="hover:underline disabled:opacity-50"
+          >
+            {item.profile.model_name} ({item.profile.format})
+          </button>
+          <button
+            type="button"
+            aria-label="Remove from shelf"
+            onclick={() => onRemoveInspectedModel?.(item.profile.path)}
+            class="ml-1 text-slate-400 hover:text-rose-300"
+          >
+            ×
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
 
   <div class="flex flex-wrap gap-2">
     <input
       bind:value={modelPath}
-      readonly
-      placeholder="Select .gguf / .safetensors / .onnx..."
+      placeholder="Select or paste path to .gguf / .safetensors / .onnx..."
       class="input-glass min-w-[220px] flex-1"
     />
     <button class="btn-secondary" disabled={scanning} onclick={pickModel}>Browse Model</button>
@@ -150,13 +225,34 @@
     {/if}
   </div>
 
+  {#if loadedModel?.companions && loadedModel.profile.format !== 'Gguf'}
+    <div class="flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-slate-950/40 px-3 py-2 text-[11px] text-slate-300">
+      <span class="text-slate-400">Folder Companions:</span>
+      <span class={loadedModel.companions.has_config_json ? 'text-emerald-300' : 'text-slate-500'}>
+        config.json {loadedModel.companions.has_config_json ? '✓' : '—'}
+      </span>
+      <span class={loadedModel.companions.has_tokenizer_json ? 'text-emerald-300' : 'text-slate-500'}>
+        tokenizer.json {loadedModel.companions.has_tokenizer_json ? '✓' : '—'}
+      </span>
+      {#if loadedModel.profile.format === 'Onnx'}
+        <span class={loadedModel.companions.has_genai_config_json ? 'text-emerald-300' : 'text-amber-300'}>
+          genai_config.json {loadedModel.companions.has_genai_config_json ? '✓' : '—'}
+        </span>
+      {/if}
+      {#if loadedModel.companions.detected_config_arch}
+        <span class="rounded bg-white/10 px-1.5 py-0.5 text-sky-300">
+          {loadedModel.companions.detected_config_arch}
+        </span>
+      {/if}
+    </div>
+  {/if}
+
   {#if settingsChangedBanner}
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/45 bg-amber-400/12 px-3 py-2 text-xs text-amber-200">
       <span>Settings changed — reload model to apply updated config &amp; diagnostics.</span>
       <button class="btn-primary py-1 text-xs" onclick={inspectCurrentModel}>Reload Model</button>
     </div>
   {/if}
-
   <div class="grid gap-1 text-xs sm:grid-cols-2">
     {#each steps as label, idx}
       <div class={scanStep > idx ? 'text-emerald-300' : scanStep === idx + 1 ? 'text-sky-300' : 'text-slate-400'}>

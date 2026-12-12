@@ -33,7 +33,44 @@
   let catalogOpen = $state(false)
   let selectedCard = $state<DataCard | null>(null)
   let loadedModel = $state<DeepModelReport | null>(null)
+  let inspectedModels = $state<DeepModelReport[]>([])
   let settingsChangedBanner = $state(false)
+
+  function upsertInspectedModel(report: DeepModelReport) {
+    const idx = inspectedModels.findIndex((m) => m.profile.path === report.profile.path)
+    if (idx >= 0) {
+      inspectedModels = inspectedModels.map((m, i) => (i === idx ? report : m))
+    } else {
+      inspectedModels = [report, ...inspectedModels]
+    }
+  }
+
+  async function handleClearActiveModel() {
+    try {
+      await api.setActiveLoadedModel(null)
+      loadedModel = null
+      settingsChangedBanner = false
+    } catch (e) {
+      showErrorModal('Clear Active Model Error', e)
+    }
+  }
+
+  async function handleSelectInspectedModel(report: DeepModelReport) {
+    try {
+      await api.setActiveLoadedModel(report.profile)
+      loadedModel = report
+      settingsChangedBanner = false
+    } catch (e) {
+      showErrorModal('Switch Model Error', e)
+    }
+  }
+
+  async function handleRemoveInspectedModel(path: string) {
+    inspectedModels = inspectedModels.filter((m) => m.profile.path !== path)
+    if (loadedModel?.profile.path === path) {
+      await handleClearActiveModel()
+    }
+  }
   let pendingGraphCardId = $state<string | null>(null)
   let pendingGraphStrategy = $state<IngestionStrategy | null>(null)
 let errorModalOpen = $state(false)
@@ -146,14 +183,19 @@ let errorModalOpen = $state(false)
           onCardSaved={(card) => (selectedCard = card)}
         />
         <FeedbackQueueCard refreshSignal={feedbackRefreshSignal} />
-        <ModelLoaderCard
+       <ModelLoaderCard
           {selectedCard}
           {loadedModel}
+          {inspectedModels}
           {settingsChangedBanner}
           onModelLoaded={(report) => {
             loadedModel = report
             settingsChangedBanner = false
+            upsertInspectedModel(report)
           }}
+          onClearActiveModel={handleClearActiveModel}
+          onSelectInspectedModel={handleSelectInspectedModel}
+          onRemoveInspectedModel={handleRemoveInspectedModel}
           onOpenCatalog={() => (catalogOpen = true)}
           onClearCatalog={() => (selectedCard = null)}
           onOpenModelGraph={openModelGraph}
@@ -161,7 +203,7 @@ let errorModalOpen = $state(false)
         />
         <IntelligenceRatingCard />
       {:else if activeTab === 'chat'}
-        <ModelChatStudio {loadedModel} />
+        <ModelChatStudio {loadedModel} onClearActiveModel={handleClearActiveModel} />
      {:else if activeTab === 'graph'}
         <DataGraphView
           pendingCardId={pendingGraphCardId}

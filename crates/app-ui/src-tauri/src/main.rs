@@ -479,6 +479,8 @@ fn main() {
             commands::model_session::start_model_session,
             commands::model_session::stop_model_session,
             commands::model_session::run_unified_chat,
+            
+            commands::model_session::set_active_loaded_model,
             commands::hub::search_hub_models,
             commands::graph::pick_code_path,
             commands::graph::analyze_code_graph,

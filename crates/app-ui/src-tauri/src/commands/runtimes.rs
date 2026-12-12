@@ -83,10 +83,8 @@ fn runtime_entry_exists_on_disk(id: &str, path: &Path) -> bool {
         find_llama_executable(path).is_some()
     }
 }
-
 /// Automatically unpacks any `.zip` entries and prunes runtimes deleted from disk.
-
-/// Automatically unpacks any previously downloaded `.zip` entries in runtime_registry.
+///Automatically unpacks any previously downloaded `.zip` entries in runtime_registry.
 fn ensure_unpacked_runtimes(
     state: &AppState,
 ) -> Result<Vec<(String, String, String, String)>, String> {

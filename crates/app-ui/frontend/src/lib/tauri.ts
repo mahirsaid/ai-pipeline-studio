@@ -210,9 +210,10 @@ export interface LoadedModelProfile {
   architecture: string
   path: string
   tensor_count: number
-  estimated_params?: number
+ estimated_params?: number
   file_size_bytes?: number
   context_length?: number | null
+  tensors?: unknown[]
 }
 
 export interface DeepModelReport {
@@ -221,11 +222,15 @@ export interface DeepModelReport {
   [key: string]: unknown
 }
 export interface ModelScanProgress {
+  step_index?: number
+  label?: string
+  completed?: boolean
+  detail?: string
+  progress_pct?: number
   step?: number
   percent?: number
   message?: string
 }
-
 export interface ModelCrawlMap {
   target_layers: string[]
   total_target_params: number
@@ -448,6 +453,8 @@ export const api = {
   stopModelSession: () => invoke<void>('stop_model_session'),
   runUnifiedChat: (messages: ChatMessage[], maxTokens?: number) =>
     invoke<RuntimeInferenceOutput>('run_unified_chat', { messages, maxTokens }),
+  setActiveLoadedModel: (profile: LoadedModelProfile | null) =>
+    invoke<void>('set_active_loaded_model', { profile }),
   runModelChat: (messages: ChatMessage[], maxTokens?: number) =>
     invoke<RuntimeInferenceOutput>('run_model_chat', { messages, maxTokens }),
   pickDataFile: () => invoke<string | null>('pick_data_file'),

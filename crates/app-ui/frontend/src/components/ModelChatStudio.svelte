@@ -13,9 +13,10 @@
 
   interface Props {
     loadedModel: DeepModelReport | null;
+    onClearActiveModel?: () => void | Promise<void>;
   }
 
-  let { loadedModel }: Props = $props();
+  let { loadedModel, onClearActiveModel }: Props = $props();
 
   let descriptor = $state<ModelSessionDescriptor | null>(null);
   let selectedWindow = $state<ChatWindowStyle | null>(null);
@@ -184,7 +185,7 @@
           </button>
         {/if}
 
-        {#if loadedModel}
+      {#if loadedModel}
           <button
             type="button"
             class="btn-good text-xs"
@@ -193,8 +194,17 @@
           >
             {warming ? 'Starting...' : descriptor?.running ? 'Restart Server' : 'Start / Refresh'}
           </button>
+          {#if onClearActiveModel}
+            <button
+              type="button"
+              class="btn-secondary text-xs"
+              disabled={warming}
+              onclick={() => onClearActiveModel?.()}
+            >
+              Use New Model
+            </button>
+          {/if}
         {/if}
-
         {#if descriptor?.running}
           <button
             type="button"
